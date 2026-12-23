@@ -12,6 +12,8 @@
 	"files": [
 		"extensions/sync-mini/index.ts",
 		"extensions/sync-mini/batch.ts",
-		"tests/batch.test.ts"
+		"extensions/sync-mini/crypto.ts",
+		"tests/batch.test.ts",
+		"tests/crypto.test.ts"
 	]
 }
