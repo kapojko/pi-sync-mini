@@ -7,8 +7,9 @@
  *   /sync auth     → configure endpoint / keys / bucket / prefix / password
  *   /sync in       → M4: pull + decrypt remote snapshot, overwrite local
  *   /sync out      → M4: push encrypted local batch (plain last-write-wins)
- *   /sync forget   → delete local sync config (remote untouched; also in the
- *                     /sync auth menu, alongside change-password & clear)
+ *
+ * Config management (reconfigure / change password / clear credentials /
+ * forget) lives exclusively in the /sync auth menu.
  */
 import {
 	VERSION,
@@ -67,13 +68,13 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("sync", {
 		description:
-			"Sync pi configuration via S3-compatible storage (status | auth | in | out | forget)",
+			"Sync pi configuration via S3-compatible storage (status | auth | in | out)",
 		getArgumentCompletions: (prefix: string) => {
 			// Complete the subcommand token only (sibling-extension pattern;
 			// pi-tui replaces the whole argument text with item.value).
 			const text = prefix.trimStart().toLowerCase();
 			if (text.includes(" ")) return null;
-			const subs = ["status", "auth", "in", "out", "forget"];
+			const subs = ["status", "auth", "in", "out"];
 			const matches = subs.filter((s) => s.startsWith(text));
 			return matches.length > 0
 				? matches.map((s) => ({ value: s, label: `/sync ${s}` }))
@@ -90,9 +91,6 @@ export default function (pi: ExtensionAPI) {
 					case "auth":
 						await cmdAuth(ctx);
 						break;
-					case "forget":
-						await cmdForget(ctx);
-						break;
 					case "in":
 						await cmdSyncIn(ctx);
 						break;
@@ -101,7 +99,7 @@ export default function (pi: ExtensionAPI) {
 						break;
 					default:
 						ctx.ui.notify(
-							`pi-sync-mini: unknown subcommand "${sub}" — use status | auth | in | out | forget`,
+							`pi-sync-mini: unknown subcommand "${sub}" — use status | auth | in | out`,
 							"warning",
 						);
 				}
@@ -199,7 +197,8 @@ async function cmdAuth(ctx: ExtensionCommandContext): Promise<void> {
 			if (existing.lastSync) cleared.lastSync = existing.lastSync;
 			await saveSyncConfig(path, cleared);
 			ctx.ui.notify(
-				"pi-sync-mini: credentials cleared (machine + sync history kept; /sync forget removes the file)",
+				"pi-sync-mini: credentials cleared (machine + sync history kept; " +
+					"'Forget (delete config file)' in /sync auth removes the file)",
 				"info",
 			);
 			return;
@@ -342,7 +341,7 @@ async function changePassword(
 	);
 }
 
-// ── /sync forget ─────────────────────────────────────────────────────────
+// ── Forget (auth menu only — no standalone command) ─────────────────────
 
 async function cmdForget(ctx: ExtensionCommandContext): Promise<void> {
 	const ok = await ctx.ui.confirm(
@@ -354,7 +353,7 @@ async function cmdForget(ctx: ExtensionCommandContext): Promise<void> {
 		return;
 	}
 	await deleteSyncConfig(defaultConfigPath());
-	ctx.ui.notify("pi-sync-mini: config deleted (/sync forget)", "info");
+	ctx.ui.notify("pi-sync-mini: config file deleted", "info");
 }
 
 // ── /sync out ─────────────────────────────────────────────────────────

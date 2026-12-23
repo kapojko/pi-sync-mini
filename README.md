@@ -14,7 +14,10 @@ Full design and milestone history: [PLAN.md](PLAN.md).
 | `/sync auth` | wizard: endpoint, region, bucket, keys, machine alias, config name (prefix), password; connection test. Menu when already configured: reconfigure / change password / clear credentials / forget |
 | `/sync out` | push: encrypt local batch → single atomic PUT (last-write-wins) |
 | `/sync in` | pull: decrypt remote → verify hash → backup replaced files → atomic write → `ctx.reload()` |
-| `/sync forget` | delete the local config file (remote untouched); also available as a menu item under `/sync auth` |
+
+Config management — reconfigure, change password, clear credentials, forget
+(delete the local config file; remote untouched) — lives exclusively in the
+`/sync auth` menu.
 
 ## What gets synced
 
