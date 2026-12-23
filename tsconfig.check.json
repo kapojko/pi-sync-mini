@@ -1,0 +1,15 @@
+{
+	"compilerOptions": {
+		"strict": true,
+		"noEmit": true,
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"target": "es2022",
+		"skipLibCheck": true,
+		"allowImportingTsExtensions": true,
+		"types": ["node"]
+	},
+	"files": [
+		"extensions/sync-mini/index.ts"
+	]
+}
