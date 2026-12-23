@@ -191,7 +191,13 @@ export async function s3Request(
 	s: S3Settings,
 	method: "HEAD" | "GET" | "PUT",
 	key: string,
-	opts: { body?: Buffer; contentType?: string; timeoutMs?: number } = {},
+	opts: {
+		body?: Buffer;
+		contentType?: string;
+		/** Bare metadata keys ("hash", …) — sent + signed as x-amz-meta-*. */
+		metadata?: Record<string, string>;
+		timeoutMs?: number;
+	} = {},
 ): Promise<S3Response> {
 	const url = new URL(normalizeEndpoint(s.endpoint));
 	const path = objectPath(s.bucket, s.prefix, key);
@@ -206,6 +212,12 @@ export async function s3Request(
 		"x-amz-date": amzDate,
 	};
 	if (opts.contentType) signHeaders["content-type"] = opts.contentType;
+	// all x-amz-* headers must be signed (AWS rule)
+	if (opts.metadata) {
+		for (const [k, v] of Object.entries(opts.metadata)) {
+			signHeaders["x-amz-meta-" + k.toLowerCase()] = v;
+		}
+	}
 
 	const { authorization } = signRequest({
 		method,
@@ -226,6 +238,11 @@ export async function s3Request(
 		"x-amz-date": amzDate,
 	};
 	if (opts.contentType) fetchHeaders["content-type"] = opts.contentType;
+	if (opts.metadata) {
+		for (const [k, v] of Object.entries(opts.metadata)) {
+			fetchHeaders["x-amz-meta-" + k.toLowerCase()] = v;
+		}
+	}
 
 	let res: Response;
 	try {
@@ -288,16 +305,17 @@ export async function getObject(
 	return { status, body, meta: status === 200 ? parseMetadata(headers) : null };
 }
 
-/** PUT body as application/octet-stream. Throws S3Error on any failure. */
+/** PUT body as application/octet-stream, optionally with x-amz-meta-* metadata.
+ *  Throws S3Error on any failure. */
 export async function putObject(
 	s: S3Settings,
 	body: Buffer,
-	key: string = SNAPSHOT_KEY,
-	timeoutMs?: number,
+	opts: { key?: string; metadata?: Record<string, string>; timeoutMs?: number } = {},
 ): Promise<void> {
-	await s3Request(s, "PUT", key, {
+	await s3Request(s, "PUT", opts.key ?? SNAPSHOT_KEY, {
 		body,
 		contentType: "application/octet-stream",
-		timeoutMs,
+		metadata: opts.metadata,
+		timeoutMs: opts.timeoutMs,
 	});
 }

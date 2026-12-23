@@ -15,9 +15,11 @@
 		"extensions/sync-mini/crypto.ts",
 		"extensions/sync-mini/s3.ts",
 		"extensions/sync-mini/config.ts",
+		"extensions/sync-mini/sync.ts",
 		"tests/batch.test.ts",
 		"tests/crypto.test.ts",
 		"tests/sigv4.test.ts",
-		"tests/config.test.ts"
+		"tests/config.test.ts",
+		"tests/sync.test.ts"
 	]
 }

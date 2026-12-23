@@ -17,8 +17,10 @@ import {
 	type ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import { batchHash, collectBatch } from "./batch.ts";
-import { weakPasswordWarning } from "./crypto.ts";
+import { DecryptError, decryptBlob, weakPasswordWarning } from "./crypto.ts";
+import { applyPayload, preparePush } from "./sync.ts";
 import {
+	deobfuscatePassword,
 	defaultConfigPath,
 	deleteSyncConfig,
 	isConfigured,
@@ -29,7 +31,7 @@ import {
 	validateSyncConfig,
 	type SyncConfig,
 } from "./config.ts";
-import { SNAPSHOT_KEY, headObject } from "./s3.ts";
+import { SNAPSHOT_KEY, getObject, headObject, putObject } from "./s3.ts";
 
 const EXT_VERSION = "0.1.0";
 
@@ -52,8 +54,10 @@ export default function (pi: ExtensionAPI) {
 						await cmdForget(ctx);
 						break;
 					case "in":
+						await cmdSyncIn(ctx);
+						break;
 					case "out":
-						ctx.ui.notify(`pi-sync-mini: /sync ${sub} arrives in milestone M4`, "warning");
+						await cmdSyncOut(ctx);
 						break;
 					default:
 						ctx.ui.notify(
@@ -259,4 +263,159 @@ async function cmdForget(ctx: ExtensionCommandContext): Promise<void> {
 	}
 	await deleteSyncConfig(defaultConfigPath());
 	ctx.ui.notify("pi-sync-mini: config deleted (/sync forget)", "info");
+}
+
+// ── /sync out ─────────────────────────────────────────────────────────
+
+async function cmdSyncOut(ctx: ExtensionCommandContext): Promise<void> {
+	const path = defaultConfigPath();
+	const cfg = await loadSyncConfig(path);
+	if (!isConfigured(cfg)) {
+		ctx.ui.notify("pi-sync-mini: not configured — run /sync auth first", "warning");
+		return;
+	}
+
+	const password = cfg.passwordObf
+		? deobfuscatePassword(cfg.passwordObf)
+		: await ctx.ui.input("Sync password (push)", "(typed visibly — no masking in pi v1)");
+	if (password === undefined) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+	if (password.length === 0) throw new Error("password must not be empty");
+
+	// confirm summary carries file count + combined hash (review #15)
+	const files = await collectBatch(getAgentDir());
+	const localHash = batchHash(files);
+	const ok = await ctx.ui.confirm(
+		"Push local config to S3?",
+		`Overwrites the remote snapshot (last-write-wins).\n` +
+			`${files.length} files · batch hash ${localHash.slice(0, 16)}…\n` +
+			`target: ${cfg.endpoint} / ${cfg.bucket} / ${cfg.prefix}`,
+	);
+	if (!ok) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+
+	const prepared = await preparePush({
+		agentDir: getAgentDir(),
+		password,
+		machine: cfg.machine,
+		piver: VERSION,
+		syncv: EXT_VERSION,
+	});
+	await putObject(s3Settings(cfg), prepared.blob, { metadata: prepared.metadata });
+
+	cfg.lastSync = {
+		direction: "out",
+		batchHash: prepared.batchHash,
+		at: new Date().toISOString(),
+		machine: cfg.machine,
+	};
+	await saveSyncConfig(path, cfg);
+	ctx.ui.notify(
+		`pi-sync-mini: pushed ${prepared.fileCount} files · hash ${prepared.batchHash.slice(0, 16)}…`,
+		"info",
+	);
+}
+
+// ── /sync in ───────────────────────────────────────────────────────────
+
+async function cmdSyncIn(ctx: ExtensionCommandContext): Promise<void> {
+	const path = defaultConfigPath();
+	const cfg = await loadSyncConfig(path);
+	if (!isConfigured(cfg)) {
+		ctx.ui.notify("pi-sync-mini: not configured — run /sync auth first", "warning");
+		return;
+	}
+
+	const files = await collectBatch(getAgentDir());
+	const localHash = batchHash(files);
+
+	const { meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
+	if (!meta) {
+		ctx.ui.notify(
+			"pi-sync-mini: no remote snapshot — nothing to pull (use /sync out to create one)",
+			"warning",
+		);
+		return;
+	}
+	if (meta.hash === localHash) {
+		ctx.ui.notify("pi-sync-mini: already in sync — nothing to do", "info");
+		return;
+	}
+
+	const ok = await ctx.ui.confirm(
+		"Pull remote config from S3?",
+		`Overwrites local files (overwrite-only — no deletions).\n` +
+			`remote: pushed ${meta.created || "?"} from ${meta.machine || "?"} · ${meta.filecount} files · hash ${meta.hash.slice(0, 16)}…\n` +
+			`local:  ${files.length} files · hash ${localHash.slice(0, 16)}…`,
+	);
+	if (!ok) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+
+	const blobRes = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
+	if (!blobRes.body) throw new Error("remote snapshot body missing");
+
+	// Decrypt retries (review #8): stored password first, then prompts (≤3 total).
+	const attempts: Array<string | undefined> = [];
+	if (cfg.passwordObf) attempts.push(deobfuscatePassword(cfg.passwordObf));
+	while (attempts.length < 3) attempts.push(undefined);
+
+	let plaintext: string | null = null;
+	for (let i = 0; i < attempts.length; i++) {
+		const pw =
+			attempts[i] ??
+			(await ctx.ui.input(
+				`Sync password (pull, attempt ${i + 1}/3)`,
+				"(typed visibly — no masking in pi v1)",
+			));
+		if (pw === undefined) {
+			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return;
+		}
+		try {
+			plaintext = await decryptBlob(blobRes.body, pw);
+			break;
+		} catch (err) {
+			if (!(err instanceof DecryptError)) throw err; // shape/S3 errors abort
+			ctx.ui.notify(
+				`pi-sync-mini: decrypt failed — wrong password or corrupted data (attempt ${i + 1}/3)`,
+				"warning",
+			);
+		}
+	}
+	if (plaintext === null) {
+		ctx.ui.notify("pi-sync-mini: could not decrypt after 3 attempts — nothing written", "error");
+		return;
+	}
+
+	const result = await applyPayload({
+		agentDir: getAgentDir(),
+		payloadJson: plaintext,
+		expectedHash: meta.hash,
+	});
+
+	cfg.lastSync = {
+		direction: "in",
+		batchHash: meta.hash,
+		at: new Date().toISOString(),
+		machine: cfg.machine,
+	};
+	await saveSyncConfig(path, cfg);
+
+	const lines = [
+		`pi-sync-mini: pulled ${result.written.length} files from ${meta.machine || "?"} · hash ${meta.hash.slice(0, 16)}…`,
+		`written: ${result.written.join(", ")}`,
+	];
+	if (result.backupDir) lines.push(`previous versions backed up: ${result.backupDir}`);
+	ctx.ui.notify(lines.join("\n"), "info");
+
+	// PLAN §8 (review #7): apply settings/auth changes immediately. The handler
+	// keeps running in the old call frame; session_start re-fires with
+	// reason "reload", which the startup check skips (M5) — no loop.
+	await ctx.reload();
 }
