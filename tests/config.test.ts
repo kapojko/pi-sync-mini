@@ -5,11 +5,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	deobfuscatePassword,
+	defaultMachineAlias,
 	deleteSyncConfig,
+	osName,
 	isConfigured,
 	loadSyncConfig,
 	normalizePrefix,
@@ -37,8 +39,21 @@ test("validateSyncConfig: defaults + normalization", () => {
 	assert.equal(cfg.endpoint, "https://s3.example.com"); // default port stripped, host lowered
 	assert.equal(cfg.region, "us-east-1"); // default
 	assert.equal(cfg.prefix, "pi-config/yuryk"); // slash-trimmed
-	assert.ok(cfg.machine.length > 0); // hostname default
+	assert.equal(cfg.machine, defaultMachineAlias()); // <hostname>_<os> default
 	assert.ok(isConfigured(cfg));
+});
+
+test("osName: platform → family (windows/macos/linux, default linux)", () => {
+	assert.equal(osName("win32"), "windows");
+	assert.equal(osName("darwin"), "macos");
+	assert.equal(osName("linux"), "linux");
+	assert.equal(osName("freebsd"), "linux"); // default branch
+});
+
+test("defaultMachineAlias: <hostname>_<os>, never blank", () => {
+	const alias = defaultMachineAlias();
+	assert.ok(alias.startsWith(hostname() + "_"));
+	assert.ok(/_(windows|linux|macos)$/.test(alias));
 });
 
 test("validateSyncConfig: empty/partial config → not configured (cleared state)", () => {

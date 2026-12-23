@@ -76,6 +76,23 @@ export function normalizePrefix(raw: string): string {
 	return segs.join("/");
 }
 
+/** OS family for machine aliases: win32→windows, darwin→macos, else linux. */
+export function osName(platform: string): string {
+	switch (platform) {
+		case "win32":
+			return "windows";
+		case "darwin":
+			return "macos";
+		default:
+			return "linux";
+	}
+}
+
+/** Default machine alias: `<hostname>_<os>` (e.g. ACER-NITRO5-JK_windows). */
+export function defaultMachineAlias(): string {
+	return `${hostname()}_${osName(process.platform)}`;
+}
+
 /**
  * Validate + normalize a parsed config object. Lenient about MISSING fields
  * (they become "" → isConfigured false — that's the "cleared" state); strict
@@ -103,7 +120,7 @@ export function validateSyncConfig(raw: unknown): SyncConfig {
 	const accessKeyId = str("accessKeyId");
 	const secretAccessKey = str("secretAccessKey");
 	const region = str("region") || "us-east-1";
-	const machine = str("machine") || hostname();
+	const machine = str("machine") || defaultMachineAlias();
 
 	const cfg: SyncConfig = {
 		endpoint,

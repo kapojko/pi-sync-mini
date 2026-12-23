@@ -7,9 +7,9 @@
  *   /sync auth     → configure endpoint / keys / bucket / prefix / password
  *   /sync in       → M4: pull + decrypt remote snapshot, overwrite local
  *   /sync out      → M4: push encrypted local batch (plain last-write-wins)
- *   /sync forget   → delete local sync config (remote untouched)
+ *   /sync forget   → delete local sync config (remote untouched; also in the
+ *                     /sync auth menu, alongside change-password & clear)
  */
-import { hostname } from "node:os";
 import {
 	VERSION,
 	getAgentDir,
@@ -22,6 +22,7 @@ import { applyPayload, preparePush } from "./sync.ts";
 import {
 	deobfuscatePassword,
 	defaultConfigPath,
+	defaultMachineAlias,
 	deleteSyncConfig,
 	isConfigured,
 	loadSyncConfig,
@@ -167,11 +168,21 @@ async function cmdAuth(ctx: ExtensionCommandContext): Promise<void> {
 	if (isConfigured(existing)) {
 		const choice = await ctx.ui.select("pi-sync-mini is configured", [
 			"Reconfigure",
+			"Change password",
 			"Clear credentials",
+			"Forget (delete config file)",
 			"Cancel",
 		]);
 		if (choice === undefined || choice === "Cancel") {
 			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return;
+		}
+		if (choice === "Change password") {
+			await changePassword(ctx, existing, path);
+			return;
+		}
+		if (choice === "Forget (delete config file)") {
+			await cmdForget(ctx); // its own confirm dialog gates the deletion
 			return;
 		}
 		if (choice === "Clear credentials") {
@@ -217,14 +228,19 @@ async function authWizard(
 	if (region === undefined) return;
 	const bucket = await ask("Bucket", existing?.bucket || "");
 	if (bucket === undefined) return;
-	const prefix = await ask("Config name (object prefix in bucket)", existing?.prefix || "");
-	if (prefix === undefined) return;
 	const accessKeyId = await ask("Access key ID", existing?.accessKeyId || "");
 	if (accessKeyId === undefined) return;
 	const secretAccessKey = await ask("Secret access key", existing?.secretAccessKey || "");
 	if (secretAccessKey === undefined) return;
-	const machine = await ask("Machine alias", existing?.machine || hostname());
-	if (machine === undefined) return;
+	// Machine alias last-but-one (user decision): placeholder = existing alias,
+	// or <hostname>_<os> default; empty input accepts the placeholder.
+	const machineDefault = existing?.machine || defaultMachineAlias();
+	const machineInput = await ask("Machine alias (empty = default)", machineDefault);
+	if (machineInput === undefined) return;
+	const machine = machineInput.trim() === "" ? machineDefault : machineInput.trim();
+	// Config name (object prefix) — grouped with the machine/password tail.
+	const prefix = await ask("Config name (object prefix in bucket)", existing?.prefix || "");
+	if (prefix === undefined) return;
 
 	// Password step (PLAN §5/§8; review #8: change-while-remote-exists warning).
 	let passwordObf = existing?.passwordObf;
@@ -288,6 +304,41 @@ async function authWizard(
 		`pi-sync-mini: configured — ${cfg.endpoint} / ${cfg.bucket} / ${cfg.prefix} ` +
 			`(connection OK; ${remoteExists ? "remote snapshot exists" : "no remote snapshot yet"})`,
 		"info",
+	);
+}
+
+/**
+ * /sync auth → "Change password": password-only fast path, all other fields
+ * kept as-is. No connection test (fields unchanged → offline-friendly). The
+ * undecryptable-remote warning is unconditional: correct whenever a snapshot
+ * exists, and we don't want a network roundtrip just for a warning. Empty
+ * input = keep current (the wizard's password step instead rejects empty).
+ */
+async function changePassword(
+	ctx: ExtensionCommandContext,
+	existing: SyncConfig,
+	path: string,
+): Promise<void> {
+	const pw = await ctx.ui.input(
+		"New sync password",
+		"(typed visibly — no masking in pi v1; empty = keep current)",
+	);
+	if (pw === undefined) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+	if (pw.trim() === "") {
+		ctx.ui.notify("pi-sync-mini: empty input — password unchanged", "info");
+		return;
+	}
+	const weak = weakPasswordWarning(pw);
+	if (weak) ctx.ui.notify(`pi-sync-mini: warning — ${weak}`, "warning");
+
+	await saveSyncConfig(path, { ...existing, passwordObf: obfuscatePassword(pw) });
+	ctx.ui.notify(
+		"pi-sync-mini: password changed — an existing remote snapshot stays undecryptable " +
+			"until the next /sync out (run it now to re-encrypt the remote)",
+		"warning",
 	);
 }
 

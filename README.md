@@ -11,10 +11,10 @@ Full design and milestone history: [PLAN.md](PLAN.md).
 | Command | Behavior |
 |---------|----------|
 | `/sync` | status: local batch + remote verdict (in sync / diverged / no remote / error) |
-| `/sync auth` | wizard: endpoint, region, bucket, config name (prefix), keys, machine alias, password; connection test; reconfigure / clear-credentials menu when already configured |
+| `/sync auth` | wizard: endpoint, region, bucket, keys, machine alias, config name (prefix), password; connection test. Menu when already configured: reconfigure / change password / clear credentials / forget |
 | `/sync out` | push: encrypt local batch → single atomic PUT (last-write-wins) |
 | `/sync in` | pull: decrypt remote → verify hash → backup replaced files → atomic write → `ctx.reload()` |
-| `/sync forget` | delete local sync config (remote untouched) |
+| `/sync forget` | delete the local config file (remote untouched); also available as a menu item under `/sync auth` |
 
 ## What gets synced
 
@@ -78,8 +78,9 @@ purpose. Redirects are never followed.
 - **Backups contain plaintext secrets**: `.sync-mini-backup/` holds pre-sync
   copies including `auth.json` (0600/0700 on POSIX, keep last 5). Delete freely.
 - **Password input is visible** (pi's `ctx.ui.input` has no masking in v1).
-- Changing the password while a remote snapshot exists leaves the remote
-  undecryptable until the next `/sync out` (the wizard warns about this).
+- Changing the password (`/sync auth` → Change password, or Reconfigure)
+  leaves an existing remote snapshot undecryptable until the next
+  `/sync out` (the flow warns about this).
 
 ## Caveats
 
