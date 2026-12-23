@@ -20,6 +20,7 @@
 		"tests/crypto.test.ts",
 		"tests/sigv4.test.ts",
 		"tests/config.test.ts",
-		"tests/sync.test.ts"
+		"tests/sync.test.ts",
+		"tests/s3-integration.test.ts"
 	]
 }

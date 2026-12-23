@@ -248,7 +248,9 @@ export async function s3Request(
 
 	// `host` is NOT set here — undici derives it from the URL; endpoint
 	// normalization guarantees the signed value matches what is sent.
+	// `authorization` MUST be sent — it is the signature we just computed.
 	const fetchHeaders: Record<string, string> = {
+		"authorization": authorization,
 		"x-amz-content-sha256": bodyHash,
 		"x-amz-date": amzDate,
 	};
