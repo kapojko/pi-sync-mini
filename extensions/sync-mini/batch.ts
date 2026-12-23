@@ -1,0 +1,267 @@
+/**
+ * Config batch collection, normalization, hashing, payload (de)serialization,
+ * and S3 metadata build/parse — PLAN.md §3–§6.
+ *
+ * Pure module (fs + crypto only, no pi imports): the agent dir is a parameter,
+ * never resolved here, so tests run against temporary directories. index.ts
+ * passes getAgentDir().
+ */
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+
+// ── Batch definition (PLAN.md §3) ────────────────────────────────────────
+
+/** Fixed items; all but the first are optional (may not exist on a machine). */
+export const FIXED_FILES = [
+	"settings.json",
+	"models.json",
+	"auth.json",
+	"keybindings.json",
+] as const;
+
+/** settings.json is required — absence means a broken agent dir. */
+export const REQUIRED_FILE = "settings.json";
+
+/**
+ * Root *.json files excluded from the wildcard scan (PLAN.md §3.2), matched
+ * case-insensitively (case-insensitive filesystems). settings.json/auth.json
+ * are listed to prevent duplicates; they remain valid payload paths.
+ */
+export const EXCLUDED_ROOT_JSON = new Set([
+	"settings.json", // fixed item — no duplicate
+	"auth.json", // fixed item — no duplicate
+	"models-store.json", // auto-generated provider catalog
+	"crashes.json", // machine state
+	"mcp.json", // v1.2 scope — must not slip in via the wildcard
+	"pi-sync-mini.json", // this extension's own config/state
+]);
+
+const FIXED_SET = new Set<string>(FIXED_FILES);
+
+export interface BatchFile {
+	/** Path relative to the agent dir; slash-separated, root level only. */
+	path: string;
+	/** Normalized (CRLF→LF) UTF-8 content. */
+	content: string;
+	/** sha256 of the normalized UTF-8 bytes, hex. */
+	sha256: string;
+	/** Normalized byte length (post CRLF→LF) — review #15. */
+	size: number;
+}
+
+/** Prefix for the combined-hash domain separation (PLAN.md §4). */
+export const BATCH_VERSION = "pi-sync-batch-v1";
+
+/** CRLF → LF (PLAN.md §4: the Win/Linux equalizer). Lone CRs left untouched. */
+export function normalizeText(s: string): string {
+	return s.replace(/\r\n/g, "\n");
+}
+
+export function sha256Hex(data: string): string {
+	return createHash("sha256").update(data, "utf8").digest("hex");
+}
+
+function byPath(a: BatchFile, b: BatchFile): number {
+	return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
+/**
+ * Collect the config batch from `agentDir` (PLAN.md §3.1 + §3.2).
+ * Deterministic: results sorted by path. Unreadable wildcard files are skipped
+ * (a broken optional file must not block the rest); a missing REQUIRED_FILE
+ * throws.
+ */
+export async function collectBatch(agentDir: string): Promise<BatchFile[]> {
+	const files: BatchFile[] = [];
+	const seen = new Set<string>();
+
+	const add = async (path: string, optional: boolean): Promise<void> => {
+		let raw: string;
+		try {
+			raw = await readFile(join(agentDir, path), "utf8");
+		} catch (err) {
+			if (optional) return;
+			throw new Error(
+				`required batch file missing: ${path} (${(err as Error).message})`,
+			);
+		}
+		const content = normalizeText(raw);
+		files.push({
+			path,
+			content,
+			sha256: sha256Hex(content),
+			size: Buffer.byteLength(content, "utf8"),
+		});
+		seen.add(path.toLowerCase());
+	};
+
+	// §3.1 fixed items
+	for (const f of FIXED_FILES) {
+		await add(f, f !== REQUIRED_FILE);
+	}
+
+	// §3.2 wildcard: root *.json minus exclusions
+	const entries = await readdir(agentDir, { withFileTypes: true });
+	for (const e of entries) {
+		if (!e.isFile()) continue; // directories / symlinks / other non-files
+		const name = e.name;
+		const lower = name.toLowerCase();
+		if (!lower.endsWith(".json")) continue;
+		if (EXCLUDED_ROOT_JSON.has(lower)) continue;
+		if (seen.has(lower)) continue; // already added as a fixed item
+		await add(name, true);
+	}
+
+	files.sort(byPath);
+	return files;
+}
+
+/**
+ * Combined batch hash (PLAN.md §4) — the sync-verdict source of truth:
+ * sha256("pi-sync-batch-v1\n" + sorted "path:sha256\n" lines).
+ */
+export function batchHash(files: BatchFile[]): string {
+	const lines = [...files].sort(byPath).map((f) => `${f.path}:${f.sha256}`).join("\n");
+	return createHash("sha256").update(`${BATCH_VERSION}\n${lines}\n`, "utf8").digest("hex");
+}
+
+// ── Payload (de)serialization (PLAN.md §5) ───────────────────────────────
+
+export interface SyncPayload {
+	v: 1;
+	files: Record<string, string>;
+}
+
+export function serializePayload(files: BatchFile[]): string {
+	const payload: SyncPayload = { v: 1, files: {} };
+	for (const f of files) payload.files[f.path] = f.content;
+	return JSON.stringify(payload);
+}
+
+/** Parse + shape-validate a decrypted payload (review #13: shape errors are
+ *  reported as shape errors, not blamed on the password). */
+export function parsePayload(json: string): SyncPayload {
+	const obj: unknown = JSON.parse(json);
+	if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+		throw new Error("payload: not an object");
+	}
+	const p = obj as { v?: unknown; files?: unknown };
+	if (p.v !== 1) throw new Error(`payload: unsupported version ${String(p.v)}`);
+	if (typeof p.files !== "object" || p.files === null || Array.isArray(p.files)) {
+		throw new Error("payload: files map missing");
+	}
+	for (const [k, val] of Object.entries(p.files as Record<string, unknown>)) {
+		if (typeof val !== "string") throw new Error(`payload: non-string content for ${k}`);
+	}
+	return obj as SyncPayload;
+}
+
+/**
+ * Validate decrypted payload paths BEFORE writing (PLAN §8 write safety,
+ * review #6). Root-level `*.json` only; reject absolute paths, `..`, drive
+ * letters, backslashes, subfolders, non-json, and excluded names (especially
+ * `pi-sync-mini.json`). settings/auth/models/keybindings are allowed (fixed
+ * items despite their exclusion-set entries).
+ */
+export function validatePayloadPaths(files: Record<string, string>): void {
+	for (const p of Object.keys(files)) {
+		const lower = p.toLowerCase();
+		if (p.length === 0) throw new Error("payload: empty path");
+		if (/^\.\.?$/.test(p)) throw new Error(`payload: escape path: ${p}`);
+		if (p.includes("\\")) throw new Error(`payload: backslash in path: ${p}`);
+		if (p.includes("/")) throw new Error(`payload: subfolder path not allowed: ${p}`);
+		if (/^[A-Za-z]:/.test(p)) throw new Error(`payload: drive letter path: ${p}`);
+		if (p.startsWith("/") || p.startsWith("./")) {
+			throw new Error(`payload: absolute/escape path: ${p}`);
+		}
+		if (!lower.endsWith(".json")) throw new Error(`payload: non-json file: ${p}`);
+		if (EXCLUDED_ROOT_JSON.has(lower) && !FIXED_SET.has(lower)) {
+			throw new Error(`payload: excluded file in payload: ${p}`);
+		}
+	}
+}
+
+// ── S3 user metadata (PLAN.md §6) ────────────────────────────────────────
+
+/** Plaintext remote summary carried in `x-amz-meta-*` headers (no body). */
+export interface SyncMetadata {
+	hash: string; // combined batch hash — sync-verdict source of truth
+	created: string; // ISO-8601 push time
+	machine: string; // machine alias (decoded)
+	piver: string; // pi version
+	syncv: string; // pi-sync-mini version
+	filecount: string; // batch file count (decimal string)
+}
+
+const META_PREFIX = "x-amz-meta-";
+const HEX64 = /^[0-9a-f]{64}$/i;
+const META_KEY = /^[a-z0-9-]+$/;
+
+/**
+ * x-amz-meta values must be printable ASCII (PLAN §14): trim; if the alias
+ * contains non-ASCII, base64-encode it and set machineb64=1 (review-driven
+ * sanitization).
+ */
+export function sanitizeMachine(raw: string): { value: string; encoded: boolean } {
+	const trimmed = raw.trim();
+	if (/^[\x20-\x7E]*$/.test(trimmed)) return { value: trimmed, encoded: false };
+	return { value: Buffer.from(trimmed, "utf8").toString("base64"), encoded: true };
+}
+
+/** Build the x-amz-meta-* map for a PUT (keys lowercase per S3 convention). */
+export function buildMetadata(opts: {
+	hash: string;
+	created?: string;
+	machine: string;
+	piver: string;
+	syncv: string;
+	filecount: number;
+}): Record<string, string> {
+	if (!HEX64.test(opts.hash)) throw new Error(`metadata: invalid batch hash: ${opts.hash}`);
+	const m = sanitizeMachine(opts.machine);
+	const meta: Record<string, string> = {
+		"hash": opts.hash.toLowerCase(),
+		"created": opts.created ?? new Date().toISOString(),
+		"machine": m.value,
+		"machineb64": m.encoded ? "1" : "0",
+		"piver": opts.piver,
+		"syncv": opts.syncv,
+		"filecount": String(opts.filecount),
+	};
+	for (const k of Object.keys(meta)) {
+		if (!META_KEY.test(k)) throw new Error(`metadata: invalid key: ${k}`);
+	}
+	return meta;
+}
+
+/**
+ * Parse metadata from response headers (record of header name → value; the
+ * s3 layer adapts fetch Headers to this). Returns null when absent or
+ * malformed (no valid `hash`) — callers treat that as "no remote snapshot".
+ */
+export function parseMetadata(headers: Record<string, string>): SyncMetadata | null {
+	const lower: Record<string, string> = {};
+	for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
+	const get = (key: string): string | undefined => lower[META_PREFIX + key];
+
+	const hash = get("hash");
+	if (!hash || !HEX64.test(hash)) return null;
+
+	let machine = get("machine") ?? "";
+	if (get("machineb64") === "1") {
+		try {
+			machine = Buffer.from(machine, "base64").toString("utf8");
+		} catch {
+			// keep raw value if base64 is garbage
+		}
+	}
+	return {
+		hash: hash.toLowerCase(),
+		created: get("created") ?? "",
+		machine,
+		piver: get("piver") ?? "",
+		syncv: get("syncv") ?? "",
+		filecount: get("filecount") ?? "0",
+	};
+}
