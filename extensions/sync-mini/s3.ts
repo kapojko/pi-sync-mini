@@ -178,6 +178,21 @@ function toAmzDate(now: Date): string {
 	return now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 }
 
+/**
+ * Extract `<Code>`/`<Message>` from an S3 XML error body (regex, no deps).
+ * S3-compatible providers put the real explanation there (e.g.
+ * "InvalidRequestException: The region you specified is not valid") —
+ * surfacing it turns bare "HTTP 400" into something actionable.
+ */
+export function parseS3ErrorBody(body: Buffer | null): string | null {
+	if (!body || body.length === 0) return null;
+	const text = body.toString("utf8");
+	const code = /<Code>([\s\S]*?)<\/Code>/.exec(text)?.[1]?.trim();
+	const message = /<Message>([\s\S]*?)<\/Message>/.exec(text)?.[1]?.trim();
+	if (!code && !message) return null;
+	return [code, message].filter(Boolean).join(": ");
+}
+
 // ── Request layer ────────────────────────────────────────────────────────
 
 export interface S3Response {
@@ -268,20 +283,39 @@ export async function s3Request(
 	if (res.status >= 300 && res.status < 400) {
 		throw new S3Error(`redirect (${res.status}) — check endpoint (redirects not followed)`, res.status);
 	}
-	if (res.status === 403) {
-		// review #12: real S3 answers 403 (not 404) for a missing object when
-		// credentials lack s3:ListBucket — keep the message ambiguous on purpose.
+
+	// Read the body when present (GET/PUT). HEAD responses carry NO body by
+	// HTTP spec — so HEAD errors are diagnostic-free without the retry below.
+	let body: Buffer | null =
+		method === "HEAD" || res.status === 404 ? null : Buffer.from(await res.arrayBuffer());
+
+	if (res.status >= 400 && res.status !== 404) {
+		if (method === "HEAD") {
+			// Retry as GET purely to fetch the provider's XML error body. The GET
+			// path never re-enters this branch (method !== "HEAD") — no recursion.
+			// If the GET itself fails, its error (already carrying the XML detail)
+			// propagates — more informative than the bare HEAD status.
+			const diag = await s3Request(s, "GET", key, { ...opts, body: undefined });
+			body = diag.body;
+		}
+		const detail = parseS3ErrorBody(body);
+		const where = ` (path: ${path})`;
+		if (res.status === 403) {
+			// review #12: real S3 answers 403 (not 404) for a missing object when
+			// credentials lack s3:ListBucket — the XML body (when readable) helps.
+			throw new S3Error(
+				`access denied (HTTP 403)${
+					detail ? ` — ${detail}` : " — check key/secret/permissions (object may also be missing)"
+				}${where}`,
+				403,
+			);
+		}
 		throw new S3Error(
-			"access denied — check key/secret/permissions (object may also be missing)",
-			403,
+			`S3 ${method} failed: HTTP ${res.status}${detail ? ` — ${detail}` : ""}${where}`,
+			res.status,
 		);
 	}
-	if (res.status >= 400 && res.status !== 404) {
-		throw new S3Error(`S3 ${method} failed: HTTP ${res.status}`, res.status);
-	}
 
-	const body =
-		method === "HEAD" || res.status === 404 ? null : Buffer.from(await res.arrayBuffer());
 	return { status: res.status, headers, body };
 }
 

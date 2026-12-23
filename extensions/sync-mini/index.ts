@@ -67,6 +67,17 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("sync", {
 		description:
 			"Sync pi configuration via S3-compatible storage (status | auth | in | out | forget)",
+		getArgumentCompletions: (prefix: string) => {
+			// Complete the subcommand token only (sibling-extension pattern;
+			// pi-tui replaces the whole argument text with item.value).
+			const text = prefix.trimStart().toLowerCase();
+			if (text.includes(" ")) return null;
+			const subs = ["status", "auth", "in", "out", "forget"];
+			const matches = subs.filter((s) => s.startsWith(text));
+			return matches.length > 0
+				? matches.map((s) => ({ value: s, label: `/sync ${s}` }))
+				: null;
+		},
 		handler: async (args, ctx) => {
 			const sub = (args.trim().split(/\s+/)[0] ?? "").toLowerCase();
 			try {
@@ -252,9 +263,11 @@ async function authWizard(
 		...(existing?.lastSync ? { lastSync: existing.lastSync } : {}),
 	});
 
-	// Connection test (PLAN §8): HEAD snapshot.enc — 200/404 = OK; anything
-	// else throws S3Error → caught by the command wrapper → config NOT saved.
-	const test = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
+	// Connection test (PLAN §8): GET snapshot.enc — 200/404 = OK; anything else
+	// throws S3Error carrying the provider's XML error detail → caught by the
+	// command wrapper → config NOT saved. GET (not HEAD) so error bodies are
+	// readable — HEAD error responses carry no body by HTTP spec.
+	const test = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
 	const remoteExists = test.status === 200;
 
 	if (

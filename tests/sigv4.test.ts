@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import {
 	normalizeEndpoint,
 	objectPath,
+	parseS3ErrorBody,
 	signRequest,
 	uriEncode,
 } from "../extensions/sync-mini/s3.ts";
@@ -168,4 +169,18 @@ test("objectPath: path-style, per-segment encoding, prefix slash-trim", () => {
 	assert.equal(objectPath("b", "/a/b/", "k.json"), "/b/a/b/k.json");
 	assert.equal(objectPath("b", "", "snapshot.enc"), "/b/snapshot.enc");
 	assert.equal(objectPath("b", "a b", "k"), "/b/a%20b/k");
+});
+
+test("parseS3ErrorBody: extracts Code + Message; null on empty/junk", () => {
+	const xml = Buffer.from(
+		'<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidRequestException</Code><Message>The region you specified is not valid.</Message></Error>',
+		"utf8",
+	);
+	assert.equal(
+		parseS3ErrorBody(xml),
+		"InvalidRequestException: The region you specified is not valid.",
+	);
+	assert.equal(parseS3ErrorBody(null), null);
+	assert.equal(parseS3ErrorBody(Buffer.from("", "utf8")), null);
+	assert.equal(parseS3ErrorBody(Buffer.from("not xml at all", "utf8")), null);
 });
