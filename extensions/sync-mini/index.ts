@@ -35,7 +35,35 @@ import { SNAPSHOT_KEY, getObject, headObject, putObject } from "./s3.ts";
 
 const EXT_VERSION = "0.1.0";
 
+/** Remote hashes already notified this process (review #11: one notice per
+ *  divergence per process, even across reloads). */
+const notifiedRemoteHashes = new Set<string>();
+
 export default function (pi: ExtensionAPI) {
+	// PLAN §9: silent startup divergence check. Only on reason "startup"
+	// (skips reload/new/resume/fork); fire-and-forget; all failures silent.
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason !== "startup") return;
+		void (async () => {
+			try {
+				const cfg = await loadSyncConfig(defaultConfigPath());
+				if (!isConfigured(cfg)) return;
+				const files = await collectBatch(getAgentDir());
+				const localHash = batchHash(files);
+				const { meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY, 3000);
+				if (!meta || meta.hash === localHash) return;
+				if (notifiedRemoteHashes.has(meta.hash)) return;
+				notifiedRemoteHashes.add(meta.hash);
+				ctx.ui.notify(
+					`pi-sync-mini: remote config differs (pushed ${meta.created || "?"} from ${meta.machine || "?"}) — run /sync status`,
+					"warning",
+				);
+			} catch {
+				// offline / unconfigured / any failure: silent by design (PLAN §9)
+			}
+		})();
+	});
+
 	pi.registerCommand("sync", {
 		description:
 			"Sync pi configuration via S3-compatible storage (status | auth | in | out | forget)",

@@ -5,7 +5,8 @@ bucket. Encrypted snapshot with slim plaintext S3 metadata, hash-based divergenc
 slash-command driven. Pure Node, zero runtime dependencies — same philosophy as the
 other `pi-*-mini` extensions.
 
-Status: **planning**, decisions locked 2026-12-23.
+Status: **M0–M5 implemented** (43 tests green); M6 release (real bucket +
+second machine) pending. Decisions locked 2026-12-23.
 
 ---
 
