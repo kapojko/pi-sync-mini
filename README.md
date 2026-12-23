@@ -97,7 +97,7 @@ purpose. Redirects are never followed.
 ## Development
 
 - `npm run check` — typecheck (`tsc`, noEmit)
-- `npm test` — unit tests (43 tests; Node native TS stripping)
+- `npm test` — unit + integration tests (47 tests; Node native TS stripping)
 - `pi -e ./extensions/sync-mini/index.ts` — run against a real pi instance
 
 Modules: `batch.ts` (collection/hashing/metadata), `crypto.ts` (envelope),

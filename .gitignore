@@ -6,3 +6,9 @@ npm-debug.log*
 Thumbs.db
 .env
 .env.local
+
+# pi-sync-mini runtime artifacts (defense in depth — normally these live in
+# the pi agent dir, never in the repo; ignore them if that ever changes)
+pi-sync-mini.json
+.sync-mini-backup/
+*.pisync-tmp
