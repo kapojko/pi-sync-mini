@@ -158,6 +158,7 @@ test("normalizeEndpoint: strips trailing slash + default ports, rejects junk", (
 	assert.equal(normalizeEndpoint("https://S3.Example.com"), "https://s3.example.com"); // host lowercased
 	assert.throws(() => normalizeEndpoint("ftp://x"), /http\(s\)/);
 	assert.throws(() => normalizeEndpoint("not a url"), /invalid endpoint/);
+	assert.throws(() => normalizeEndpoint("http://s3.example.com"), /HTTPS/);
 	assert.throws(() => normalizeEndpoint("https://s3.example.com/bucket"), /path/);
 });
 

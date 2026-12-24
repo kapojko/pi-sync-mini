@@ -83,7 +83,7 @@ export function maskSecrets(content: string): MaskResult {
 	const walk = (value: unknown): unknown => {
 		if (Array.isArray(value)) return value.map(walk);
 		if (typeof value === "object" && value !== null) {
-			const out: Record<string, unknown> = {};
+			const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 			for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
 				if (typeof v === "string" && isSecretKey(k)) {
 					maskedCount++;

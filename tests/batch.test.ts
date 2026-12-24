@@ -106,17 +106,17 @@ test("collectBatch: missing settings.json throws; missing optional files skipped
 	}
 });
 
-test("collectBatch: broken optional file skipped; broken settings throws unreadable", async () => {
+test("collectBatch: broken optional file aborts; broken settings throws unreadable", async () => {
 	const dir = await tempAgentDir();
 	try {
 		await writeFile(join(dir, "settings.json"), '{"packages":["x"]}\n');
 		await writeFile(join(dir, "auth.json"), "{broken json");
-		const files = await collectBatch(dir);
-		assert.deepEqual(
-			files.map((f) => f.path),
-			["settings.json"],
+		await assert.rejects(
+			() => collectBatch(dir),
+			/optional batch file unreadable: auth\.json/,
 		);
 
+		await writeFile(join(dir, "auth.json"), "{}\n");
 		await writeFile(join(dir, "settings.json"), "{broken json");
 		await assert.rejects(
 			() => collectBatch(dir),
@@ -160,7 +160,7 @@ test("batchHash: order-independent and content-sensitive", () => {
 	assert.match(batchHash(a), /^[0-9a-f]{64}$/);
 });
 
-test("payload: serialize → parse roundtrip (v2, filtered map)", () => {
+test("payload: serialize → parse roundtrip (authenticated v3, filtered map)", () => {
 	const files: BatchFile[] = [
 		{
 			path: "settings.json",
@@ -172,7 +172,8 @@ test("payload: serialize → parse roundtrip (v2, filtered map)", () => {
 		{ path: "auth.json", content: "{}\n", sha256: "y", size: 3 },
 	];
 	const parsed = parsePayload(serializePayload(files));
-	assert.equal(parsed.v, 2);
+	assert.equal(parsed.v, 3);
+	assert.equal(parsed.hash, batchHash(files));
 	assert.deepEqual(parsed.files, {
 		"settings.json": '{\n  "packages": []\n}\n',
 		"auth.json": "{}\n",
@@ -180,22 +181,30 @@ test("payload: serialize → parse roundtrip (v2, filtered map)", () => {
 	assert.deepEqual(parsed.filtered, { "settings.json": ["lastChangelogVersion"] });
 });
 
-test("payload: v1 (pre-0.3.0) rejected with actionable scope message", () => {
+test("payload: legacy v1 rejected with actionable scope message", () => {
 	assert.throws(
 		() => parsePayload(JSON.stringify({ v: 1, files: { "settings.json": "{}" } })),
-		/pre-0\.3\.0 scope.*\/sync out/,
+		/legacy v1.*\/sync out/,
 	);
 });
 
 test("payload: parse rejects malformed shapes (review #13)", () => {
+	const hash = "a".repeat(64);
 	assert.throws(() => parsePayload("[]"), /not an object/);
-	assert.throws(() => parsePayload('{"v":3,"files":{}}'), /unsupported version 3/);
-	assert.throws(() => parsePayload('{"v":2,"files":[]}'), /files map missing/);
-	assert.throws(() => parsePayload('{"v":2,"files":{"settings.json":5}}'), /non-string content/);
-	assert.throws(() => parsePayload('{"v":2,"files":{},"filtered":[]}'), /filtered map malformed/);
+	assert.throws(() => parsePayload('{"v":4,"files":{}}'), /unsupported version 4/);
+	assert.throws(() => parsePayload('{"v":3,"files":{}}'), /authenticated hash missing/);
+	assert.throws(() => parsePayload(JSON.stringify({ v: 3, hash, files: [] })), /files map missing/);
 	assert.throws(
-		() => parsePayload('{"v":2,"files":{},"filtered":{"settings.json":[5]}}'),
-		/filtered entries for settings\.json malformed/,
+		() => parsePayload(JSON.stringify({ v: 3, hash, files: { "settings.json": 5 } })),
+		/non-string content/,
+	);
+	assert.throws(
+		() => parsePayload(JSON.stringify({ v: 3, hash, files: {}, filtered: [] })),
+		/filtered map malformed/,
+	);
+	assert.throws(
+		() => parsePayload(JSON.stringify({ v: 3, hash, files: {}, filtered: { "settings.json": [5] } })),
+		/filtered entry for unknown file/,
 	);
 });
 
@@ -222,7 +231,7 @@ test("validatePayloadPaths: membership in the curated batch is the whole check",
 	];
 	for (const p of bad) {
 		assert.throws(
-			() => validatePayloadPaths({ [p]: "" }),
+			() => validatePayloadPaths({ "settings.json": "", [p]: "" }),
 			/not in sync batch/,
 			`expected reject: ${JSON.stringify(p)}`,
 		);

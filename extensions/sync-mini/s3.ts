@@ -15,7 +15,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { parseMetadata } from "./batch.ts";
 
-/** The single object under the configured prefix (PLAN §6, decision #7). */
+/** The single object under the Config ID prefix (PLAN §6, decision #7). */
 export const SNAPSHOT_KEY = "snapshot.enc";
 
 const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
@@ -23,10 +23,13 @@ const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
 export class S3Error extends Error {
 	/** HTTP status, or 0 for network/timeout failures. */
 	readonly status: number;
-	constructor(message: string, status: number) {
+	/** Provider XML detail, when available. */
+	readonly detail: string | null;
+	constructor(message: string, status: number, detail: string | null = null) {
 		super(message);
 		this.name = "S3Error";
 		this.status = status;
+		this.detail = detail;
 	}
 }
 
@@ -35,7 +38,7 @@ export interface S3Settings {
 	endpoint: string;
 	region: string;
 	bucket: string;
-	/** "config name"; no leading/trailing slashes. */
+	/** Internal object prefix; production configs use users/<config-id>. */
 	prefix: string;
 	accessKeyId: string;
 	secretAccessKey: string;
@@ -74,6 +77,8 @@ export interface SigV4Params {
 	method: string; // GET | PUT | HEAD | ...
 	/** Raw absolute path (slashes preserved; never normalized — S3 rule). */
 	path: string;
+	/** Already encoded canonical path, for callers that build the URL path first. */
+	canonicalUri?: string;
 	/** Header name → value; names are lowercased internally; host required. */
 	headers: Record<string, string>;
 	/** Hex sha256 of the payload (or UNSIGNED-PAYLOAD). */
@@ -106,7 +111,7 @@ export function signRequest(p: SigV4Params): {
 	const names = Object.keys(headers).sort();
 	if (!names.includes("host")) throw new Error("sigv4: host header required");
 
-	const canonicalUri = uriEncode(p.path, false);
+	const canonicalUri = p.canonicalUri ?? uriEncode(p.path, false);
 	// Each header line ends with \n; the format then adds one more \n before
 	// SignedHeaders (the blank line in AWS examples).
 	const canonicalHeaders = names.map((n) => `${n}:${headers[n]}\n`).join("");
@@ -151,6 +156,15 @@ export function normalizeEndpoint(raw: string): string {
 	}
 	if (url.protocol !== "https:" && url.protocol !== "http:") {
 		throw new Error("endpoint must be http(s)");
+	}
+	const hostname = url.hostname.toLowerCase();
+	const loopback =
+		hostname === "localhost" ||
+		hostname === "::1" ||
+		hostname === "[::1]" ||
+		/^127\./.test(hostname);
+	if (url.protocol === "http:" && !loopback) {
+		throw new Error("endpoint must use HTTPS (HTTP is allowed only for loopback development)");
 	}
 	if (url.pathname !== "/" && url.pathname !== "") {
 		throw new Error("endpoint must not include a path (origin only)");
@@ -211,6 +225,9 @@ export async function s3Request(
 		contentType?: string;
 		/** Bare metadata keys ("hash", …) — sent + signed as x-amz-meta-*. */
 		metadata?: Record<string, string>;
+		/** Conditional write headers; both are included in the signature. */
+		ifMatch?: string;
+		ifNoneMatch?: string;
 		timeoutMs?: number;
 	} = {},
 ): Promise<S3Response> {
@@ -227,6 +244,8 @@ export async function s3Request(
 		"x-amz-date": amzDate,
 	};
 	if (opts.contentType) signHeaders["content-type"] = opts.contentType;
+	if (opts.ifMatch) signHeaders["if-match"] = opts.ifMatch;
+	if (opts.ifNoneMatch) signHeaders["if-none-match"] = opts.ifNoneMatch;
 	// all x-amz-* headers must be signed (AWS rule)
 	if (opts.metadata) {
 		for (const [k, v] of Object.entries(opts.metadata)) {
@@ -237,6 +256,7 @@ export async function s3Request(
 	const { authorization } = signRequest({
 		method,
 		path,
+		canonicalUri: path,
 		headers: signHeaders,
 		bodyHash,
 		region: s.region,
@@ -255,6 +275,8 @@ export async function s3Request(
 		"x-amz-date": amzDate,
 	};
 	if (opts.contentType) fetchHeaders["content-type"] = opts.contentType;
+	if (opts.ifMatch) fetchHeaders["if-match"] = opts.ifMatch;
+	if (opts.ifNoneMatch) fetchHeaders["if-none-match"] = opts.ifNoneMatch;
 	if (opts.metadata) {
 		for (const [k, v] of Object.entries(opts.metadata)) {
 			fetchHeaders["x-amz-meta-" + k.toLowerCase()] = v;
@@ -310,48 +332,83 @@ export async function s3Request(
 					detail ? ` — ${detail}` : " — check key/secret/permissions (object may also be missing)"
 				}${where}`,
 				403,
+				detail,
 			);
 		}
 		throw new S3Error(
 			`S3 ${method} failed: HTTP ${res.status}${detail ? ` — ${detail}` : ""}${where}`,
 			res.status,
+			detail,
 		);
 	}
 
 	return { status: res.status, headers, body };
 }
 
-/** HEAD snapshot.enc → status + parsed metadata (null when 404/no metadata). */
+/** HEAD snapshot.enc → status, metadata hint, and ETag for conditional writes. */
 export async function headObject(
 	s: S3Settings,
 	key: string = SNAPSHOT_KEY,
 	timeoutMs?: number,
-): Promise<{ status: number; meta: ReturnType<typeof parseMetadata> }> {
+): Promise<{ status: number; meta: ReturnType<typeof parseMetadata>; etag: string | null }> {
 	const { status, headers } = await s3Request(s, "HEAD", key, { timeoutMs });
-	return { status, meta: status === 200 ? parseMetadata(headers) : null };
+	return { status, meta: status === 200 ? parseMetadata(headers) : null, etag: headers.etag ?? null };
 }
 
-/** GET snapshot.enc → status + body + parsed metadata (body null on 404). */
+/** GET snapshot.enc → status, body, metadata hint, and ETag. */
 export async function getObject(
 	s: S3Settings,
 	key: string = SNAPSHOT_KEY,
 	timeoutMs?: number,
-): Promise<{ status: number; body: Buffer | null; meta: ReturnType<typeof parseMetadata> }> {
+): Promise<{
+	status: number;
+	body: Buffer | null;
+	meta: ReturnType<typeof parseMetadata>;
+	etag: string | null;
+}> {
 	const { status, headers, body } = await s3Request(s, "GET", key, { timeoutMs });
-	return { status, body, meta: status === 200 ? parseMetadata(headers) : null };
+	return {
+		status,
+		body,
+		meta: status === 200 ? parseMetadata(headers) : null,
+		etag: headers.etag ?? null,
+	};
 }
 
-/** PUT body as application/octet-stream, optionally with x-amz-meta-* metadata.
- *  Throws S3Error on any failure. */
+/** PUT body as application/octet-stream, optionally with metadata and
+ * signed If-Match/If-None-Match conditions. */
 export async function putObject(
 	s: S3Settings,
 	body: Buffer,
-	opts: { key?: string; metadata?: Record<string, string>; timeoutMs?: number } = {},
+	opts: {
+		key?: string;
+		metadata?: Record<string, string>;
+		ifMatch?: string;
+		ifNoneMatch?: string;
+		timeoutMs?: number;
+	} = {},
 ): Promise<void> {
 	await s3Request(s, "PUT", opts.key ?? SNAPSHOT_KEY, {
 		body,
 		contentType: "application/octet-stream",
 		metadata: opts.metadata,
+		ifMatch: opts.ifMatch,
+		ifNoneMatch: opts.ifNoneMatch,
 		timeoutMs: opts.timeoutMs,
 	});
+}
+
+/** True only for responses that indicate conditional headers are unsupported,
+ * not for a failed precondition (which must never trigger an unconditional PUT). */
+export function isConditionalUnsupported(err: unknown): boolean {
+	if (!(err instanceof S3Error)) return false;
+	if (err.status === 501 || err.status === 405) return true;
+	return (
+		err.status === 400 &&
+		/if-match|if-none-match|not implemented|not supported/i.test(err.detail ?? "")
+	);
+}
+
+export function isPreconditionFailed(err: unknown): boolean {
+	return err instanceof S3Error && err.status === 412;
 }

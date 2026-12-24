@@ -1,20 +1,10 @@
 /**
- * pi-sync-mini — sync pi user configuration across machines via an
- * S3-compatible bucket. See PLAN.md for the full design.
+ * pi-sync-mini — sync pi user configuration across machines via S3.
  *
- * Commands:
- *   /sync          → status (local batch + remote verdict)
- *   /sync auth     → configure endpoint / keys / bucket / prefix / password
- *   /sync in       → pull: decrypt remote snapshot, MERGE sync views into
- *                    local files (filtered-out local parts preserved),
- *                    backup + atomic write; prints a /reload hint (0.3.0:
- *                    no auto-reload — consistent with manual config edits)
- *   /sync out      → push encrypted local batch (plain last-write-wins)
- *   /sync diff     → per-file local↔remote comparison (line diffs, secrets
- *                    fingerprinted; password only needed when diverged)
- *
- * Config management (reconfigure / change password / clear credentials /
- * forget) lives exclusively in the /sync auth menu.
+ * A Config ID is a random UUID namespace. The object layout is
+ * users/<config-id>/snapshot.enc; plaintext S3 metadata is only a hint. Pull
+ * and diff always decrypt and verify the authenticated payload before making
+ * a verdict or writing files.
  */
 import {
 	VERSION,
@@ -25,38 +15,47 @@ import {
 import {
 	batchHash,
 	collectBatch,
-	normalizeText,
 	parsePayload,
-	sha256Hex,
+	verifyPayload,
 	type BatchFile,
+	type SyncMetadata,
+	type SyncPayload,
 } from "./batch.ts";
 import { DecryptError, decryptBlob, weakPasswordWarning } from "./crypto.ts";
 import { applyPayload, preparePush } from "./sync.ts";
 import { diffBatches, renderDiff } from "./diff.ts";
 import {
+	configPrefix,
 	deobfuscatePassword,
 	defaultConfigPath,
 	defaultMachineAlias,
 	deleteSyncConfig,
+	generateConfigId,
 	isConfigured,
 	loadSyncConfig,
+	normalizeConfigId,
 	obfuscatePassword,
 	s3Settings,
 	saveSyncConfig,
 	validateSyncConfig,
 	type SyncConfig,
 } from "./config.ts";
-import { SNAPSHOT_KEY, getObject, headObject, putObject } from "./s3.ts";
+import {
+	SNAPSHOT_KEY,
+	S3Error,
+	getObject,
+	headObject,
+	isConditionalUnsupported,
+	isPreconditionFailed,
+	putObject,
+} from "./s3.ts";
 
-const EXT_VERSION = "0.3.0";
+const EXT_VERSION = "0.4.0";
 
-/** Remote hashes already notified this process (review #11: one notice per
- *  divergence per process, even across reloads). */
+/** Remote metadata hashes already notified this process. */
 const notifiedRemoteHashes = new Set<string>();
 
 export default function (pi: ExtensionAPI) {
-	// PLAN §9: silent startup divergence check. Only on reason "startup"
-	// (skips reload/new/resume/fork); fire-and-forget; all failures silent.
 	pi.on("session_start", async (event, ctx) => {
 		if (event.reason !== "startup") return;
 		void (async () => {
@@ -65,16 +64,17 @@ export default function (pi: ExtensionAPI) {
 				if (!isConfigured(cfg)) return;
 				const files = await collectBatch(getAgentDir());
 				const localHash = batchHash(files);
-				const { meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY, 3000);
-				if (!meta || meta.hash === localHash) return;
-				if (notifiedRemoteHashes.has(meta.hash)) return;
-				notifiedRemoteHashes.add(meta.hash);
+				const head = await headObject(s3Settings(cfg), SNAPSHOT_KEY, 3000);
+				// Metadata is only a startup hint; never claim blob equality from it.
+				if (head.status === 404 || !head.meta || head.meta.hash === localHash) return;
+				if (notifiedRemoteHashes.has(head.meta.hash)) return;
+				notifiedRemoteHashes.add(head.meta.hash);
 				ctx.ui.notify(
-					`pi-sync-mini: remote config differs (pushed ${meta.created || "?"} from ${meta.machine || "?"}) — run /sync status`,
+					`pi-sync-mini: remote metadata differs (pushed ${head.meta.created || "?"} from ${head.meta.machine || "?"}) — run /sync status`,
 					"warning",
 				);
 			} catch {
-				// offline / unconfigured / any failure: silent by design (PLAN §9)
+				// Offline, unconfigured, or invalid remote: silent by design.
 			}
 		})();
 	});
@@ -83,8 +83,6 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Sync pi configuration via S3-compatible storage (status | auth | in | out | diff)",
 		getArgumentCompletions: (prefix: string) => {
-			// Complete the subcommand token only (sibling-extension pattern;
-			// pi-tui replaces the whole argument text with item.value).
 			const text = prefix.trimStart().toLowerCase();
 			if (text.includes(" ")) return null;
 			const subs = ["status", "auth", "in", "out", "diff"];
@@ -126,12 +124,11 @@ export default function (pi: ExtensionAPI) {
 	});
 }
 
-// ── /sync status ─────────────────────────────────────────────────────────
+// ── /sync status ────────────────────────────────────────────────────────
 
 async function cmdStatus(ctx: ExtensionCommandContext): Promise<void> {
 	const lines = [`pi-sync-mini — status (ext ${EXT_VERSION}, pi ${VERSION})`];
-
-	let files;
+	let files: BatchFile[];
 	try {
 		files = await collectBatch(getAgentDir());
 	} catch (err) {
@@ -148,19 +145,22 @@ async function cmdStatus(ctx: ExtensionCommandContext): Promise<void> {
 		return;
 	}
 
-	lines.push(`remote: ${cfg.endpoint} · bucket ${cfg.bucket} · prefix ${cfg.prefix}`);
+	lines.push(`remote: ${cfg.endpoint} · bucket ${cfg.bucket} · config ${cfg.configId}`);
 	try {
-		const { status, meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
-		if (status === 404 || !meta) {
+		const head = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
+		if (head.status === 404) {
 			lines.push("remote: no snapshot yet — /sync out to create one");
-		} else if (meta.hash === localHash) {
-			lines.push(`remote: IN SYNC (pushed ${meta.created || "?"} from ${meta.machine || "?"})`);
+		} else if (!head.meta) {
+			lines.push("remote: ERROR — snapshot exists but metadata is missing or invalid");
+		} else if (head.meta.hash === localHash) {
+			lines.push(
+				`remote: metadata matches local (blob not verified; pushed ${head.meta.created || "?"} from ${head.meta.machine || "?"})`,
+			);
 		} else {
 			lines.push(
-				`remote: DIVERGED — pushed ${meta.created || "?"} from ${meta.machine || "?"}, ` +
-					`hash ${meta.hash.slice(0, 16)}…, ${meta.filecount} files`,
+				`remote: metadata DIVERGED — pushed ${head.meta.created || "?"} from ${head.meta.machine || "?"}, hash ${head.meta.hash.slice(0, 16)}…, ${head.meta.filecount} files`,
 			);
-			lines.push("  → /sync in (take remote) or /sync out (push local)");
+			lines.push("  → /sync in (verify and take remote) or /sync out (push local)");
 		}
 	} catch (err) {
 		lines.push(`remote: ERROR — ${(err as Error).message}`);
@@ -173,12 +173,11 @@ async function cmdStatus(ctx: ExtensionCommandContext): Promise<void> {
 	ctx.ui.notify(lines.join("\n"), "info");
 }
 
-// ── /sync auth ───────────────────────────────────────────────────────────
+// ── /sync auth ──────────────────────────────────────────────────────────
 
 async function cmdAuth(ctx: ExtensionCommandContext): Promise<void> {
 	const path = defaultConfigPath();
 	const existing = await loadSyncConfig(path);
-
 	if (isConfigured(existing)) {
 		const choice = await ctx.ui.select("pi-sync-mini is configured", [
 			"Reconfigure",
@@ -196,16 +195,15 @@ async function cmdAuth(ctx: ExtensionCommandContext): Promise<void> {
 			return;
 		}
 		if (choice === "Forget (delete config file)") {
-			await cmdForget(ctx); // its own confirm dialog gates the deletion
+			await cmdForget(ctx);
 			return;
 		}
 		if (choice === "Clear credentials") {
-			// PLAN §8: drop connection fields; KEEP machine + lastSync history.
 			const cleared: SyncConfig = {
 				endpoint: "",
 				region: existing.region,
 				bucket: "",
-				prefix: "",
+				configId: "",
 				accessKeyId: "",
 				secretAccessKey: "",
 				machine: existing.machine,
@@ -213,13 +211,11 @@ async function cmdAuth(ctx: ExtensionCommandContext): Promise<void> {
 			if (existing.lastSync) cleared.lastSync = existing.lastSync;
 			await saveSyncConfig(path, cleared);
 			ctx.ui.notify(
-				"pi-sync-mini: credentials cleared (machine + sync history kept; " +
-					"'Forget (delete config file)' in /sync auth removes the file)",
+				"pi-sync-mini: credentials cleared (machine + sync history kept; 'Forget' removes the file)",
 				"info",
 			);
 			return;
 		}
-		// fall through → Reconfigure
 	}
 	await authWizard(ctx, existing, path);
 }
@@ -230,7 +226,6 @@ async function authWizard(
 	path: string,
 ): Promise<void> {
 	ctx.ui.notify("pi-sync-mini: setup wizard (Escape cancels at any step)", "info");
-
 	const ask = async (title: string, placeholder: string): Promise<string | undefined> => {
 		const v = await ctx.ui.input(title, placeholder);
 		if (v === undefined) ctx.ui.notify("pi-sync-mini: cancelled", "info");
@@ -247,28 +242,65 @@ async function authWizard(
 	if (accessKeyId === undefined) return;
 	const secretAccessKey = await ask("Secret access key", existing?.secretAccessKey || "");
 	if (secretAccessKey === undefined) return;
-	// Machine alias last-but-one (user decision): placeholder = existing alias,
-	// or <hostname>_<os> default; empty input accepts the placeholder.
 	const machineDefault = existing?.machine || defaultMachineAlias();
 	const machineInput = await ask("Machine alias (empty = default)", machineDefault);
 	if (machineInput === undefined) return;
 	const machine = machineInput.trim() === "" ? machineDefault : machineInput.trim();
-	// Config name (object prefix) — grouped with the machine/password tail.
-	const prefix = await ask("Config name (object prefix in bucket)", existing?.prefix || "");
-	if (prefix === undefined) return;
 
-	// Password step (PLAN §5/§8; review #8: change-while-remote-exists warning).
+	// Config ID is explicitly tri-state during reconfiguration. In particular,
+	// empty text never means "keep current" for this field.
+	const idOptions = existing?.configId
+		? ["Keep current Config ID", "Enter existing Config ID", "Generate new Config ID"]
+		: ["Generate new Config ID", "Enter existing Config ID"];
+	const idChoice = await ctx.ui.select("Config ID", idOptions);
+	if (idChoice === undefined) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+	let configId: string;
+	let idChanged: boolean;
+	if (idChoice === "Keep current Config ID") {
+		if (!existing?.configId) throw new Error("no current Config ID to keep");
+		configId = existing.configId;
+		idChanged = false;
+	} else if (idChoice === "Enter existing Config ID") {
+		const entered = await ctx.ui.input(
+			"Existing Config ID (UUID)",
+			"123e4567-e89b-42d3-a456-426614174000",
+		);
+		if (entered === undefined) {
+			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return;
+		}
+		if (entered.trim() === "") {
+			throw new Error("Config ID must not be empty; choose Keep current or Generate new");
+		}
+		configId = normalizeConfigId(entered);
+		idChanged = configId !== existing?.configId;
+	} else {
+		configId = generateConfigId();
+		idChanged = true;
+	}
+
+	// Changing namespaces requires an explicit password choice; keeping the
+	// current password is offered only when the Config ID is unchanged.
 	let passwordObf = existing?.passwordObf;
-	const pwOptions = ["Enter new password"];
-	if (existing?.passwordObf) pwOptions.push("Keep current");
+	const pwOptions: string[] = [];
+	if (!idChanged && existing?.passwordObf) pwOptions.push("Keep current");
+	pwOptions.push(idChanged ? "Enter password for this Config ID" : "Enter new password");
 	pwOptions.push("Skip — prompt on every sync");
 	const pwChoice = await ctx.ui.select("Sync password", pwOptions);
 	if (pwChoice === undefined) {
 		ctx.ui.notify("pi-sync-mini: cancelled", "info");
 		return;
 	}
-	if (pwChoice === "Enter new password") {
-		const pw = await ctx.ui.input("New password", "(typed visibly — no masking in pi v1)");
+	if (pwChoice === "Skip — prompt on every sync") {
+		passwordObf = undefined;
+	} else if (pwChoice !== "Keep current") {
+		const pw = await ctx.ui.input(
+			pwChoice === "Enter password for this Config ID" ? "Password for Config ID" : "New password",
+			"(typed visibly — no masking in pi v1)",
+		);
 		if (pw === undefined) {
 			ctx.ui.notify("pi-sync-mini: cancelled", "info");
 			return;
@@ -277,16 +309,19 @@ async function authWizard(
 		const weak = weakPasswordWarning(pw);
 		if (weak) ctx.ui.notify(`pi-sync-mini: warning — ${weak}`, "warning");
 		passwordObf = obfuscatePassword(pw);
-	} else if (pwChoice === "Skip — prompt on every sync") {
-		passwordObf = undefined;
 	}
-	// "Keep current" → passwordObf remains existing?.passwordObf
 
+	if (idChanged && existing?.configId) {
+		ctx.ui.notify(
+			`pi-sync-mini: Config ID changed; old remote object ${configPrefix(existing.configId)}/snapshot.enc will be left untouched`,
+			"warning",
+		);
+	}
 	const cfg = validateSyncConfig({
 		endpoint,
 		region,
 		bucket,
-		prefix,
+		configId,
 		accessKeyId,
 		secretAccessKey,
 		machine,
@@ -294,41 +329,42 @@ async function authWizard(
 		...(existing?.lastSync ? { lastSync: existing.lastSync } : {}),
 	});
 
-	// Connection test (PLAN §8): GET snapshot.enc — 200/404 = OK; anything else
-	// throws S3Error carrying the provider's XML error detail → caught by the
-	// command wrapper → config NOT saved. GET (not HEAD) so error bodies are
-	// readable — HEAD error responses carry no body by HTTP spec.
-	const test = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
-	const remoteExists = test.status === 200;
-
-	if (
-		remoteExists &&
-		existing?.passwordObf &&
-		passwordObf &&
-		passwordObf !== existing.passwordObf
-	) {
+	let remoteExists: boolean | null = null;
+	try {
+		const test = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
+		remoteExists = test.status === 200;
+		if (remoteExists && !test.meta) {
+			ctx.ui.notify(
+				"pi-sync-mini: warning — remote snapshot exists but its metadata is missing or invalid",
+				"warning",
+			);
+		}
+	} catch (err) {
+		if (!(err instanceof S3Error) || err.status !== 403) throw err;
+		// Without ListBucket, S3 can use 403 for a missing object. Save with an
+		// explicit unverified-remote warning; signature/key errors still abort.
+		const ambiguous = /accessdenied|nosuchkey|notfound|object may also be missing/i.test(
+			`${err.detail ?? ""} ${err.message}`,
+		);
+		if (!ambiguous) throw err;
 		ctx.ui.notify(
-			"pi-sync-mini: WARNING — password changed while a remote snapshot exists; " +
-				"the remote stays undecryptable until the next /sync out",
+			"pi-sync-mini: warning — remote state is unverified (HTTP 403); check ListBucket/GetObject permissions",
 			"warning",
 		);
 	}
-
+	if (!idChanged && remoteExists && existing?.passwordObf && passwordObf && passwordObf !== existing.passwordObf) {
+		ctx.ui.notify(
+			"pi-sync-mini: WARNING — password changed while a remote snapshot exists; the remote stays undecryptable until the next /sync out",
+			"warning",
+		);
+	}
 	await saveSyncConfig(path, cfg);
 	ctx.ui.notify(
-		`pi-sync-mini: configured — ${cfg.endpoint} / ${cfg.bucket} / ${cfg.prefix} ` +
-			`(connection OK; ${remoteExists ? "remote snapshot exists" : "no remote snapshot yet"})`,
+		`pi-sync-mini: configured — Config ID ${cfg.configId} · ${cfg.endpoint} / ${cfg.bucket} / ${configPrefix(cfg.configId)} (${remoteExists === null ? "remote state unverified" : `connection OK; ${remoteExists ? "remote snapshot exists" : "no remote snapshot yet"}`})`,
 		"info",
 	);
 }
 
-/**
- * /sync auth → "Change password": password-only fast path, all other fields
- * kept as-is. No connection test (fields unchanged → offline-friendly). The
- * undecryptable-remote warning is unconditional: correct whenever a snapshot
- * exists, and we don't want a network roundtrip just for a warning. Empty
- * input = keep current (the wizard's password step instead rejects empty).
- */
 async function changePassword(
 	ctx: ExtensionCommandContext,
 	existing: SyncConfig,
@@ -348,16 +384,12 @@ async function changePassword(
 	}
 	const weak = weakPasswordWarning(pw);
 	if (weak) ctx.ui.notify(`pi-sync-mini: warning — ${weak}`, "warning");
-
 	await saveSyncConfig(path, { ...existing, passwordObf: obfuscatePassword(pw) });
 	ctx.ui.notify(
-		"pi-sync-mini: password changed — an existing remote snapshot stays undecryptable " +
-			"until the next /sync out (run it now to re-encrypt the remote)",
+		"pi-sync-mini: password changed — an existing remote snapshot stays undecryptable until the next /sync out",
 		"warning",
 	);
 }
-
-// ── Forget (auth menu only — no standalone command) ─────────────────────
 
 async function cmdForget(ctx: ExtensionCommandContext): Promise<void> {
 	const ok = await ctx.ui.confirm(
@@ -372,7 +404,7 @@ async function cmdForget(ctx: ExtensionCommandContext): Promise<void> {
 	ctx.ui.notify("pi-sync-mini: config file deleted", "info");
 }
 
-// ── /sync out ─────────────────────────────────────────────────────────
+// ── /sync out ───────────────────────────────────────────────────────────
 
 async function cmdSyncOut(ctx: ExtensionCommandContext): Promise<void> {
 	const path = defaultConfigPath();
@@ -381,7 +413,6 @@ async function cmdSyncOut(ctx: ExtensionCommandContext): Promise<void> {
 		ctx.ui.notify("pi-sync-mini: not configured — run /sync auth first", "warning");
 		return;
 	}
-
 	const password = cfg.passwordObf
 		? deobfuscatePassword(cfg.passwordObf)
 		: await ctx.ui.input("Sync password (push)", "(typed visibly — no masking in pi v1)");
@@ -391,14 +422,62 @@ async function cmdSyncOut(ctx: ExtensionCommandContext): Promise<void> {
 	}
 	if (password.length === 0) throw new Error("password must not be empty");
 
-	// confirm summary carries file count + combined hash (review #15)
+	// Collect once: this exact array is used for confirmation and encryption.
 	const files = await collectBatch(getAgentDir());
 	const localHash = batchHash(files);
+	const settings = s3Settings(cfg);
+	const head = await headObject(settings, SNAPSHOT_KEY);
+	const remoteExists = head.status === 200;
+	let remoteHash = head.meta?.hash;
+	let remoteEtag = head.etag;
+	let remoteUnknown = false;
+
+	if (remoteExists) {
+		const current = await getObject(settings, SNAPSHOT_KEY);
+		if (!current.body) throw new Error("remote changed during push preflight; nothing pushed");
+		if (head.meta && current.meta && head.meta.hash !== current.meta.hash) {
+			throw new Error("remote changed during push preflight; nothing pushed");
+		}
+		if (remoteEtag && current.etag && remoteEtag !== current.etag) {
+			throw new Error("remote changed during push preflight; nothing pushed");
+		}
+		if (current.etag) remoteEtag = current.etag;
+		try {
+			const plaintext = await decryptBlob(current.body, password);
+			const payload = parsePayload(plaintext);
+			const verified = verifyPayload(payload);
+			remoteHash = verified.hash;
+		} catch {
+			// A wrong password, legacy payload, or corrupt blob is an unknown
+			// remote, not permission to overwrite silently.
+			remoteUnknown = true;
+		}
+		if (!remoteUnknown) {
+			const expected = current.meta?.hash ?? head.meta?.hash;
+			if (expected && remoteHash !== expected) {
+				throw new Error("remote metadata does not match its authenticated payload");
+			}
+		}
+	}
+
+	const strongEtag = remoteExists && remoteEtag && !remoteEtag.startsWith("W/") ? remoteEtag : null;
+	if (remoteExists && !strongEtag) {
+		ctx.ui.notify(
+			"pi-sync-mini: warning — provider did not return a strong ETag; push will use last-write-wins",
+			"warning",
+		);
+	}
+	const remoteDescription = !remoteExists
+		? "no remote snapshot"
+		: remoteUnknown
+			? "remote exists but could not be verified with the current password"
+			: `remote hash ${remoteHash?.slice(0, 16) || "?"}…`;
 	const ok = await ctx.ui.confirm(
-		"Push local config to S3?",
-		`Overwrites the remote snapshot (last-write-wins).\n` +
+		remoteUnknown ? "Overwrite unknown remote snapshot?" : "Push local config to S3?",
+		`${remoteUnknown ? "WARNING: overwriting destroys the existing snapshot and may make it undecryptable.\n" : ""}` +
+			`${remoteDescription}.\n` +
 			`${files.length} files · batch hash ${localHash.slice(0, 16)}…\n` +
-			`target: ${cfg.endpoint} / ${cfg.bucket} / ${cfg.prefix}`,
+			`target: ${cfg.endpoint} / ${cfg.bucket} / ${configPrefix(cfg.configId)}`,
 	);
 	if (!ok) {
 		ctx.ui.notify("pi-sync-mini: cancelled", "info");
@@ -407,12 +486,29 @@ async function cmdSyncOut(ctx: ExtensionCommandContext): Promise<void> {
 
 	const prepared = await preparePush({
 		agentDir: getAgentDir(),
+		files,
 		password,
 		machine: cfg.machine,
 		piver: VERSION,
 		syncv: EXT_VERSION,
 	});
-	await putObject(s3Settings(cfg), prepared.blob, { metadata: prepared.metadata });
+	try {
+		await putObject(settings, prepared.blob, {
+			metadata: prepared.metadata,
+			ifMatch: remoteExists ? strongEtag ?? undefined : undefined,
+			ifNoneMatch: remoteExists ? undefined : "*",
+		});
+	} catch (err) {
+		if (isPreconditionFailed(err)) {
+			throw new Error("remote changed since preflight; nothing pushed — rerun /sync status");
+		}
+		if (!isConditionalUnsupported(err)) throw err;
+		ctx.ui.notify(
+			"pi-sync-mini: warning — provider does not support conditional writes; retrying with last-write-wins",
+			"warning",
+		);
+		await putObject(settings, prepared.blob, { metadata: prepared.metadata });
+	}
 
 	cfg.lastSync = {
 		direction: "out",
@@ -427,7 +523,46 @@ async function cmdSyncOut(ctx: ExtensionCommandContext): Promise<void> {
 	);
 }
 
-// ── /sync in ───────────────────────────────────────────────────────────
+// ── Verified remote loading shared by pull and diff ─────────────────────
+
+interface VerifiedRemote {
+	payloadJson: string;
+	payload: SyncPayload;
+	files: BatchFile[];
+	hash: string;
+	meta: SyncMetadata;
+}
+
+async function fetchVerifiedRemote(
+	ctx: ExtensionCommandContext,
+	cfg: SyncConfig,
+	expected: { hash: string; etag: string | null },
+	verb: "pull" | "diff",
+): Promise<VerifiedRemote | null> {
+	const settings = s3Settings(cfg);
+	const current = await getObject(settings, SNAPSHOT_KEY);
+	if (!current.body) throw new Error("remote snapshot body missing or remote changed");
+	if (!current.meta) throw new Error("remote snapshot metadata is missing or invalid");
+	if (current.meta.hash !== expected.hash) {
+		throw new Error("remote changed between HEAD and GET; nothing written");
+	}
+	if (expected.etag && current.etag && expected.etag !== current.etag) {
+		throw new Error("remote changed between HEAD and GET; nothing written");
+	}
+	const plaintext = await decryptWithRetry(ctx, cfg, current.body, verb);
+	if (plaintext === null) return null;
+	const payload = parsePayload(plaintext);
+	const verified = verifyPayload(payload, expected.hash);
+	return {
+		payloadJson: plaintext,
+		payload,
+		files: verified.files,
+		hash: verified.hash,
+		meta: current.meta,
+	};
+}
+
+// ── /sync in ────────────────────────────────────────────────────────────
 
 async function cmdSyncIn(ctx: ExtensionCommandContext): Promise<void> {
 	const path = defaultConfigPath();
@@ -436,74 +571,67 @@ async function cmdSyncIn(ctx: ExtensionCommandContext): Promise<void> {
 		ctx.ui.notify("pi-sync-mini: not configured — run /sync auth first", "warning");
 		return;
 	}
-
-	const files = await collectBatch(getAgentDir());
+	// A malformed optional local file is repairable by the pull; push and diff
+	// remain strict so they never silently omit it.
+	const files = await collectBatch(getAgentDir(), { skipBrokenOptional: true });
 	const localHash = batchHash(files);
-
-	const { meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
-	if (!meta) {
-		ctx.ui.notify(
-			"pi-sync-mini: no remote snapshot — nothing to pull (use /sync out to create one)",
-			"warning",
-		);
+	const head = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
+	if (head.status === 404) {
+		ctx.ui.notify("pi-sync-mini: no remote snapshot — nothing to pull (use /sync out to create one)", "warning");
 		return;
 	}
-	if (meta.hash === localHash) {
-		ctx.ui.notify("pi-sync-mini: already in sync — nothing to do", "info");
+	if (!head.meta) throw new Error("remote snapshot exists but metadata is missing or invalid");
+	const remote = await fetchVerifiedRemote(
+		ctx,
+		cfg,
+		{ hash: head.meta.hash, etag: head.etag },
+		"pull",
+	);
+	if (remote === null) return;
+	if (remote.hash === localHash) {
+		ctx.ui.notify("pi-sync-mini: already in sync — authenticated payload verified", "info");
 		return;
 	}
 
 	const ok = await ctx.ui.confirm(
 		"Pull remote config from S3?",
 		`Overwrites local files (overwrite-only — no deletions).\n` +
-			`remote: pushed ${meta.created || "?"} from ${meta.machine || "?"} · ${meta.filecount} files · hash ${meta.hash.slice(0, 16)}…\n` +
+			`remote: pushed ${remote.meta.created || "?"} from ${remote.meta.machine || "?"} · ${remote.meta.filecount} files · hash ${remote.hash.slice(0, 16)}…\n` +
 			`local:  ${files.length} files · hash ${localHash.slice(0, 16)}…`,
 	);
 	if (!ok) {
 		ctx.ui.notify("pi-sync-mini: cancelled", "info");
 		return;
 	}
-
-	const blobRes = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
-	if (!blobRes.body) throw new Error("remote snapshot body missing");
-
-	const plaintext = await decryptWithRetry(ctx, cfg, blobRes.body, "pull");
-	if (plaintext === null) return;
-
+	// Do not apply a confirmation for a stale local snapshot.
+	const currentLocal = await collectBatch(getAgentDir(), { skipBrokenOptional: true });
+	if (batchHash(currentLocal) !== localHash) {
+		throw new Error("local config changed during pull; nothing written — rerun /sync in");
+	}
 	const result = await applyPayload({
 		agentDir: getAgentDir(),
-		payloadJson: plaintext,
-		expectedHash: meta.hash,
+		payloadJson: remote.payloadJson,
+		expectedHash: remote.hash,
 	});
-
 	cfg.lastSync = {
 		direction: "in",
-		batchHash: meta.hash,
+		batchHash: remote.hash,
 		at: new Date().toISOString(),
-		machine: cfg.machine,
+		machine: remote.meta.machine,
 	};
 	await saveSyncConfig(path, cfg);
-
 	const lines = [
-		`pi-sync-mini: pulled ${result.written.length} files from ${meta.machine || "?"} · hash ${meta.hash.slice(0, 16)}…`,
+		`pi-sync-mini: pulled ${result.written.length} files from ${remote.meta.machine || "?"} · hash ${remote.hash.slice(0, 16)}…`,
 		`written: ${result.written.join(", ")}`,
 	];
 	if (result.backupDir) lines.push(`previous versions backed up: ${result.backupDir}`);
 	for (const w of result.warnings) lines.push(`warning: ${w}`);
-	// 0.3.0: print-only — the user runs /reload when ready (consistent with
-	// manual settings edits; no in-process state change mid-command).
 	lines.push("run /reload to apply the changes");
 	ctx.ui.notify(lines.join("\n"), "info");
 }
 
-// ── /sync diff ─────────────────────────────────────────────────────────
+// ── /sync diff ──────────────────────────────────────────────────────────
 
-/**
- * Decrypt retries (review #8): stored obfuscated password first, then prompts
- * (≤3 total). Shared by /sync in (verb "pull") and /sync diff (verb "diff").
- * Returns null when the user cancelled or all attempts failed — the
- * notification is already shown in that case.
- */
 async function decryptWithRetry(
 	ctx: ExtensionCommandContext,
 	cfg: SyncConfig,
@@ -513,7 +641,6 @@ async function decryptWithRetry(
 	const attempts: Array<string | undefined> = [];
 	if (cfg.passwordObf) attempts.push(deobfuscatePassword(cfg.passwordObf));
 	while (attempts.length < 3) attempts.push(undefined);
-
 	for (let i = 0; i < attempts.length; i++) {
 		const pw =
 			attempts[i] ??
@@ -528,7 +655,7 @@ async function decryptWithRetry(
 		try {
 			return await decryptBlob(body, pw);
 		} catch (err) {
-			if (!(err instanceof DecryptError)) throw err; // shape/S3 errors abort
+			if (!(err instanceof DecryptError)) throw err;
 			ctx.ui.notify(
 				`pi-sync-mini: decrypt failed — wrong password or corrupted data (attempt ${i + 1}/3)`,
 				"warning",
@@ -548,8 +675,7 @@ async function cmdDiff(ctx: ExtensionCommandContext): Promise<void> {
 		ctx.ui.notify("pi-sync-mini: not configured — run /sync auth first", "warning");
 		return;
 	}
-
-	let files;
+	let files: BatchFile[];
 	try {
 		files = await collectBatch(getAgentDir());
 	} catch (err) {
@@ -557,59 +683,32 @@ async function cmdDiff(ctx: ExtensionCommandContext): Promise<void> {
 		return;
 	}
 	const localHash = batchHash(files);
-
-	const { meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
-	if (!meta) {
-		ctx.ui.notify(
-			"pi-sync-mini: no remote snapshot — nothing to diff (use /sync out to create one)",
-			"warning",
-		);
+	const head = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
+	if (head.status === 404) {
+		ctx.ui.notify("pi-sync-mini: no remote snapshot — nothing to diff (use /sync out to create one)", "warning");
 		return;
 	}
-
+	if (!head.meta) throw new Error("remote snapshot exists but metadata is missing or invalid");
+	const remote = await fetchVerifiedRemote(
+		ctx,
+		cfg,
+		{ hash: head.meta.hash, etag: head.etag },
+		"diff",
+	);
+	if (remote === null) return;
 	const lines = [
-		`pi-sync-mini — diff (remote: pushed ${meta.created || "?"} from ${meta.machine || "?"})`,
+		`pi-sync-mini — diff (remote: pushed ${remote.meta.created || "?"} from ${remote.meta.machine || "?"})`,
 		`local: ${files.length} files · hash ${localHash.slice(0, 16)}…`,
-		`remote: ${meta.filecount} files · hash ${meta.hash.slice(0, 16)}…`,
+		`remote: ${remote.files.length} files · hash ${remote.hash.slice(0, 16)}… (authenticated)`,
 	];
-	if (meta.hash === localHash) {
-		// hash equality short-circuit: identical is proven, no GET/decrypt/password
-		lines.push("identical — hashes match, no differences (no password needed)");
+	if (remote.hash === localHash) {
+		lines.push("identical — verified decrypted payload");
 		ctx.ui.notify(lines.join("\n"), "info");
 		return;
 	}
-
-	const blobRes = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
-	if (!blobRes.body) throw new Error("remote snapshot body missing");
-	const plaintext = await decryptWithRetry(ctx, cfg, blobRes.body, "diff");
-	if (plaintext === null) return;
-
-	const payload = parsePayload(plaintext);
-
-	// Normalize + verify against the metadata hash — same safety net as
-	// /sync in (a push landing mid-diff or a wrong blob aborts, nothing shown).
-	const remoteFiles: Record<string, string> = {};
-	const verify: BatchFile[] = [];
-	for (const [p, content] of Object.entries(payload.files)) {
-		const normalized = normalizeText(content);
-		remoteFiles[p] = normalized;
-		verify.push({
-			path: p,
-			content: normalized,
-			sha256: sha256Hex(normalized),
-			size: Buffer.byteLength(normalized, "utf8"),
-		});
-	}
-	const recomputed = batchHash(verify);
-	if (recomputed !== meta.hash.toLowerCase()) {
-		ctx.ui.notify(
-			"pi-sync-mini: payload hash mismatch — remote changed mid-diff or blob is wrong; no diff shown",
-			"error",
-		);
-		return;
-	}
-
-	const diff = diffBatches(files, remoteFiles, payload.filtered);
+	const remoteFiles: Record<string, string> = Object.create(null) as Record<string, string>;
+	for (const f of remote.files) remoteFiles[f.path] = f.content;
+	const diff = diffBatches(files, remoteFiles, remote.payload.filtered);
 	lines.push(...renderDiff(diff));
 	ctx.ui.notify(lines.join("\n"), "info");
 }

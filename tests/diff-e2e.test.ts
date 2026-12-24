@@ -4,7 +4,7 @@
  * side). The real bucket and the real agent dir are NEVER touched, so the
  * remote/local state is exactly what the test constructs.
  *
- * Covers: the cmdDiff flow (HEAD → hash compare → GET → decrypt → verify →
+ * Covers: the cmdDiff flow (HEAD → GET → decrypt → authenticated verify →
  * diffBatches → renderDiff) with view-level assertions (volatile keys,
  * OAuth, and *local* entries never reach the rendering), the wrong-password
  * and hash-equal branches, and the pull-merge path end-to-end.
@@ -18,10 +18,8 @@ import { join } from "node:path";
 import {
 	batchHash,
 	collectBatch,
-	normalizeText,
 	parsePayload,
-	sha256Hex,
-	type BatchFile,
+	verifyPayload,
 } from "../extensions/sync-mini/batch.ts";
 import { DecryptError, decryptBlob } from "../extensions/sync-mini/crypto.ts";
 import { diffBatches, renderDiff } from "../extensions/sync-mini/diff.ts";
@@ -122,28 +120,14 @@ async function cmdDiffFlow(
 
 	const { meta } = await headObject(settings, SNAPSHOT_KEY);
 	if (!meta) throw new Error("no remote snapshot");
-	if (meta.hash === localHash) throw new Error("hashes equal — short-circuit path");
-
 	const get = await getObject(settings, SNAPSHOT_KEY);
 	if (!get.body) throw new Error("remote snapshot body missing");
 	const plaintext = await decryptBlob(get.body, password);
 	const payload = parsePayload(plaintext);
 
-	// normalize + verify against metadata hash — same safety net as cmdDiff
-	const remoteFiles: Record<string, string> = {};
-	const verify: BatchFile[] = [];
-	for (const [p, content] of Object.entries(payload.files)) {
-		const normalized = normalizeText(content);
-		remoteFiles[p] = normalized;
-		verify.push({
-			path: p,
-			content: normalized,
-			sha256: sha256Hex(normalized),
-			size: Buffer.byteLength(normalized, "utf8"),
-		});
-	}
-	const recomputed = batchHash(verify);
-	if (recomputed !== meta.hash.toLowerCase()) throw new Error("payload hash mismatch");
+	const verified = verifyPayload(payload, meta.hash);
+	const remoteFiles: Record<string, string> = Object.create(null) as Record<string, string>;
+	for (const f of verified.files) remoteFiles[f.path] = f.content;
 
 	const diff = diffBatches(files, remoteFiles, payload.filtered);
 	return {
@@ -306,7 +290,7 @@ test("e2e diff: wrong password → DecryptError before any diff output", async (
 	}
 });
 
-test("e2e diff: identical snapshots → hash short-circuit, no decrypt needed", async () => {
+test("e2e diff: identical metadata still requires authenticated payload verification", async () => {
 	const dirA = await makeMachineA();
 	try {
 		await withServer(async (settings) => {
@@ -319,11 +303,15 @@ test("e2e diff: identical snapshots → hash short-circuit, no decrypt needed", 
 			});
 			await putObject(settings, prep.blob, { metadata: prep.metadata });
 
-			// same content re-collected → hash equality → cmdDiff short-circuits
 			const files = await collectBatch(dirA);
 			const { meta } = await headObject(settings, SNAPSHOT_KEY);
 			assert.ok(meta);
-			assert.equal(meta.hash, batchHash(files)); // equal → "identical", no GET/decrypt
+			assert.equal(meta.hash, batchHash(files));
+			const get = await getObject(settings, SNAPSHOT_KEY);
+			if (!get.body) throw new Error("no body");
+			const payload = parsePayload(await decryptBlob(get.body, REMOTE_PW));
+			const verified = verifyPayload(payload, meta.hash);
+			assert.equal(verified.hash, batchHash(files));
 		});
 	} finally {
 		await rm(dirA, { recursive: true, force: true });

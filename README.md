@@ -1,156 +1,172 @@
 # pi-sync-mini
 
-Sync pi user configuration across machines (Windows ↔ Linux) via an S3-compatible
-bucket. One encrypted object + slim plaintext metadata, hash-based divergence
-detection, slash-command driven. Zero runtime dependencies.
+Sync pi user configuration across machines (Windows ↔ Linux) through an
+S3-compatible bucket. One encrypted object, authenticated payload hashes,
+UUID-based Config IDs, and slash-command driven operation. Zero runtime
+dependencies.
 
-Full design and milestone history: [PLAN.md](PLAN.md).
+Full design notes: [PLAN.md](PLAN.md).
 
 ## Commands
 
 | Command | Behavior |
 |---------|----------|
-| `/sync` | status: local batch + remote verdict (in sync / diverged / no remote / error) |
-| `/sync auth` | wizard: endpoint, region, bucket, keys, machine alias, config name (prefix), password; connection test. Menu when already configured: reconfigure / change password / clear credentials / forget |
-| `/sync out` | push: collect sync views → encrypt → single atomic PUT (last-write-wins) |
-| `/sync in` | pull: decrypt remote → verify hash → **merge views into local files** (filtered-out local parts preserved) → backup replaced files → atomic write → prints `run /reload to apply` (no auto-reload) |
-| `/sync diff` | per-file local↔remote comparison of sync views: identical / modified (line-level unified diff) / local-only / remote-only, with "hidden by sync rules" annotations. Secret-looking values are fingerprinted (`[redacted len=N sha=…]`), never shown; password only needed when diverged (hash-equal short-circuits without decryption) |
+| `/sync` | Status: local batch plus remote metadata hint. A matching metadata hash is **not** proof that the blob is equal. |
+| `/sync auth` | Configure or reconfigure endpoint, region, bucket, keys, machine alias, Config ID, and password. The menu also supports changing/clearing credentials and forgetting the local config. |
+| `/sync out` | Collect one batch, preflight the existing remote, confirm, encrypt, and PUT the exact confirmed snapshot. Uses ETag conditions when available. |
+| `/sync in` | HEAD → GET → decrypt → verify authenticated payload → confirm → merge views into local files → backup → staged/rollback writes. Prints `run /reload to apply`; it does not auto-reload. |
+| `/sync diff` | Always GET, decrypt, and verify the remote payload before comparing. Shows masked per-file diffs; metadata equality never skips verification. |
 
-Config management — reconfigure, change password, clear credentials, forget
-(delete the local config file; remote untouched) — lives exclusively in the
-`/sync auth` menu.
+## Config IDs and authentication
+
+A Config ID is a random UUID, not a friendly name or a password-derived value.
+The object location is:
+
+```
+users/<config-id>/snapshot.enc
+```
+
+During `/sync auth`, the Config ID step is explicitly tri-state when
+reconfiguring:
+
+- **Keep current Config ID**
+- **Enter existing Config ID** (to join another machine)
+- **Generate new Config ID** (to create a new namespace)
+
+Empty input is not an implicit “keep” choice for this field. Changing the ID
+prompts for a password instead of silently reusing the old one. The old remote
+object is left untouched and the UI warns about it. The local friendly machine
+alias is independent of the Config ID.
+
+The password is still needed to decrypt a snapshot. A Config ID is a namespace,
+not a substitute for S3 authorization; see the security limitations below.
 
 ## What gets synced
 
-**0.3.0: a curated set of pi's own files — and only those.** Batch = files
-relative to the pi agent dir (`getAgentDir()`):
+The curated batch is limited to pi-owned files relative to `getAgentDir()`:
 
-- `settings.json` (required — carries the `packages` list, so the extension set
-  reproduces on a new machine), `models.json`, `auth.json`, `keybindings.json`
-  (optional, synced when present)
-- **Nothing else.** Extension configs (`web-mini.json`, `trust.json`,
-  `powershell-mini.json`, …) are never synced: a sync tool must not know
-  plugins' configs, and a user-managed whitelist would itself need syncing.
-  If an extension's config must follow you, rename its machine-local entries
-  with the `*local*` convention below — or wait for a per-extension mechanism.
+- `settings.json` (required)
+- `models.json` (optional)
+- `auth.json` (optional)
+- `keybindings.json` (optional)
 
-Each file syncs through a **sync view** — the raw content minus volatile and
-machine-dependent parts, with keys canonically sorted (2-space JSON). Hash,
-diff, and payload all operate on views, so filtered differences never cause
-divergence:
+Nothing else is collected. In particular, extension configs, logs, caches,
+`pi-sync-mini.json`, and arbitrary root JSON files are excluded.
 
-| file | view excludes |
+Each file is transformed into a canonical **sync view** before hashing,
+encryption, diffing, or transfer:
+
+| File | View excludes |
 |------|---------------|
-| `settings.json` | top-level `lastChangelogVersion`, `extensionChangelogVersions` (volatile); `defaultTools`, `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `radiusIntroShown` (machine-local — model/thinking are chosen in conjunction with the provider) |
-| `models.json` | any `*local*` entry (see rule below) |
-| `auth.json` | everything except `type: "api_key"` entries — **OAuth credentials never sync** (each machine `/login`s itself; rotation would invalidate the other machine's session) |
-| `keybindings.json` | any `*local*` entry |
+| `settings.json` | Top-level volatile fields (`lastChangelogVersion`, `extensionChangelogVersions`) and machine-local preferences (`defaultTools`, `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `radiusIntroShown`) |
+| `models.json`, `keybindings.json` | Any object key containing `local` (case-insensitive), at any depth |
+| `auth.json` | Everything except entries with `type: "api_key"`; OAuth and unknown entry types stay machine-local |
 
-**The `*local*` rule** (all files, any depth): an object key containing
-`local` (case-insensitive) marks a machine-local entry — excluded from the
-view, and **preserved on pull** (never overwritten by remote). Known
-over-match: `locale` contains `local`. On `/sync in`, local entries the views
-filter out are kept verbatim; remote views win on shared keys.
+The `*local*` rule is intentionally simple and can over-match names such as
+`locale-data`. On pull, filtered local material is preserved. If an array
+contains any machine-local material, the whole array is kept local rather than
+compacting or merging it by unstable indices; filtered array elements never
+become `null`. All batch roots must be JSON objects.
 
-Excluded from the batch entirely: `sessions/`, `cache/`, `git/`, `npm/`,
-`bin/`, `install/`, extension code, `*.jsonl` logs, `pi-sync-mini.json`
-(own config), and every non-batch root `*.json`.
+**Package synchronization is intentionally unchanged.** The `packages` list in
+`settings.json` is synced as part of the user-authored configuration. This is a
+trust-boundary decision, not a claim that a pulled snapshot is safe code: the
+password and the user’s confirmation are the approval boundary. Use a strong
+password and review `/sync diff` before pulling.
 
-**Migration (0.2.x → 0.3.0):** pre-0.3.0 snapshots (v1 payload, wildcard
-scope) are rejected with "run /sync out on the source machine" — no
-compatibility layer. One push from any machine replaces them.
+## Payload and verification
 
-## How it works
+The encrypted payload is authenticated JSON version 3:
 
-- **Hash**: SHA-256 over sorted `path:sha256` lines of the **sync views**
-  (`pi-sync-batch-v2` domain) — CRLF and key-reorder noise collapse by
-  construction, so Windows and Linux agree on identical config.
-- **Encryption**: AES-256-GCM, scrypt KDF (N=32768, r=8, explicit 64 MiB maxmem),
-  envelope header bound as AAD. Wrong password fails *before any file is written*.
-- **S3 layout**: one object `<prefix>/snapshot.enc` (encrypted batch) + plaintext
-  `x-amz-meta-*` (`hash`, `created`, `machine`, `piver`, `syncv`, `filecount`).
-  Path-style addressing; SigV4 verified against AWS official test vectors.
-- **Write safety** (`/sync in`): payload paths must be batch members (nothing
-  else is writable), recomputed view hash must equal remote metadata hash
-  **before any write**, a broken local `settings.json` aborts the pull entirely
-  (broken optional files are replaced + warned), replaced files backed up to
-  `.sync-mini-backup/<timestamp>/` (keep last 5), temp-file+rename atomic
-  writes, `auth.json` created with mode 0600 on POSIX.
-- **Merge-on-pull**: remote views win on shared keys; local parts the views
-  filter out (ignored settings keys, `*local*` entries, OAuth credentials,
-  local-only api keys) are preserved verbatim.
-- **Overwrite-only**: `/sync in` never deletes local files absent from the remote.
-- **Diff masking** (`/sync diff`): string values under key names containing secret
-  words (`key`/`secret`/`token`/`password`/`credential`/`access`/`refresh`,
-  word-boundary matched — `exaApiKey` matches, `monkey` doesn't) are replaced with
-  one-way fingerprints. Structural changes stay visible (provider login added in
-  `auth.json`, key rotation via fingerprint change); values never reach the diff
-  output. Display-only — sync itself transfers view content.
-- **OAuth never leaves the machine**: not synced, not hashed, not diffed — the
-  other machine `/login`s itself. This also removes refresh-token-rotation churn.
-- **Startup**: silent `HEAD` at session start (3 s timeout, offline-tolerant);
-  one warning per divergence per process if local ≠ remote.
-
-## Install
-
-```
-pi install git:github.com/kapojko/pi-sync-mini
+```json
+{
+  "v": 3,
+  "hash": "<combined batch hash>",
+  "files": { "settings.json": "<canonical view>" },
+  "filtered": { "settings.json": ["optional dotted paths"] }
+}
 ```
 
-(or add `git:github.com/kapojko/pi-sync-mini` to the `packages` array in
-`~/.pi/agent/settings.json`). Requires Node ≥ 23.6 (native TS stripping).
+The combined hash is inside the encrypted payload and is recomputed after
+normalization. Plaintext `x-amz-meta-*` headers are only consistency hints.
+Pull and diff reject a payload whose internal hash, paths, or metadata hint do
+not agree. Legacy v1/v2 payloads are rejected; there is no compatibility layer.
 
-## Required S3 permissions
+## Write safety
 
-Least privilege: `s3:GetObject` + `s3:PutObject` on the configured prefix
-(the prefix acts as the "config name" namespace — one bucket can host several
-independent pi-sync configs). Note: without `s3:ListBucket`, real S3 answers
-403 (not 404) for a missing object; the status message stays ambiguous on
-purpose. Redirects are never followed.
+`/sync in` prepares and validates every output before writing:
 
-## Security limitations (read this)
+- Payload paths must belong to the curated batch; `settings.json` is required.
+- A broken local `settings.json` aborts before any write. A malformed optional
+  local file can be repaired by pull and is replaced with a warning.
+- Existing files are copied to `.sync-mini-backup/<timestamp>/` (keep last 5).
+- All outputs are staged through unique temporary files, then renamed. If a
+  later rename fails, already committed files are restored from the pre-pass
+  contents. A process crash can still leave a partially committed batch; the
+  plaintext backup directory is the recovery point.
+- `auth.json` and `pi-sync-mini.json` are written with mode `0600` on POSIX;
+  backup directories/files use `0700`/`0600`. Windows relies on ACLs.
+- Pull is overwrite-only: local files absent from the remote are not deleted.
 
-- **The sync password is stored obfuscated, not encrypted**
-  (base64+XOR in `pi-sync-mini.json`). It protects against casual peeking only;
-  the real protection is the file living in your home dir (mode 0600 at
-  creation on POSIX). Use a strong password — the blob encrypts `auth.json`
-  API keys (OAuth tokens never sync). `/sync auth` can clear the stored password →
-  prompt-every-sync mode.
-- **S3 keys are stored in plaintext** in `pi-sync-mini.json` (same posture as
-  pi's own `auth.json` and TaskTool's `s3-config.json`).
-- **Backups contain plaintext secrets**: `.sync-mini-backup/` holds pre-sync
-  copies including `auth.json` (0600/0700 on POSIX, keep last 5). Delete freely.
-- **Password input is visible** (pi's `ctx.ui.input` has no masking in v1).
-- Changing the password (`/sync auth` → Change password, or Reconfigure)
-  leaves an existing remote snapshot undecryptable until the next
-  `/sync out` (the flow warns about this).
+Push collection is strict: an absent optional file is skipped, but a present
+file with a read error or malformed JSON aborts instead of silently producing
+an incomplete snapshot. Pull has a narrow repair mode for malformed optional
+files; read errors still abort.
 
-## Caveats
+## S3 protocol and concurrent pushes
 
-- **Extension configs don't sync** (0.3.0 design decision): each machine
-  configures its extensions itself. Machine-local entries inside the synced
-  files follow the `*local*` naming convention.
-- OAuth logins are per-machine by design: `/login` on each machine. API-key
-  providers sync cleanly and statically.
-- The `*local*` rule is a name-based dumb rule: `locale-data` matches (and is
-  excluded) because `locale` contains `local`. Rename to avoid surprises.
-- Machine-local `settings.json` prefs (`defaultProvider`, `defaultModel`,
-  `defaultThinkingLevel`, `defaultTools`, …) are ignored by sync — set them per
-  machine, they won't propagate (the provider/model pair differs per machine).
-- Concurrent pushes: plain last-write-wins, no locking. Bucket versioning on
-  `snapshot.enc` (if your provider supports it) is the safety net.
-- Files deleted on machine A linger on machine B (overwrite-only policy).
-- Pre-0.3.0 remote snapshots are rejected (scope change) — re-push once.
+- Path-style addressing with per-segment RFC 3986 encoding. The exact encoded
+  URL path is used for both SigV4 canonicalization and the request.
+- HEAD, GET, and PUT use signed `x-amz-content-sha256` and `x-amz-date` headers.
+- Push uses `If-Match` with a strong ETag for an existing object and
+  `If-None-Match: *` for a new object. A `412` precondition failure aborts; it
+  never triggers an unconditional retry.
+- If the provider explicitly reports conditional writes as unsupported, push
+  retries once with last-write-wins and warns. Without a strong ETag it also
+  warns and uses last-write-wins.
+- Redirects are not followed. Use HTTPS; plain HTTP is accepted only for
+  loopback development endpoints.
+
+Required permissions are `s3:GetObject` and `s3:PutObject` on the configured
+prefix. Without `s3:ListBucket`, S3 can return `403` instead of `404` for a
+missing object. Auth saves with an explicit unverified-remote warning for an
+ambiguous `AccessDenied`/missing-object 403; signature/key errors still abort.
+
+## Security limitations
+
+- The saved password is obfuscated (base64 + XOR), **not encrypted**. It protects
+  against casual peeking only. The config file’s POSIX mode is `0600`; use a
+  strong password.
+- S3 access keys and the obfuscated password are stored in
+  `pi-sync-mini.json` in plaintext/obfuscated form respectively.
+- Backups contain plaintext secrets, including `auth.json`.
+- Password input is visible because the current pi UI has no masking input.
+- S3 metadata exposes the batch hash, machine alias, timestamps, and versions.
+- Diff secret masking is heuristic. It fingerprints secret-looking keys, but it
+  is display hardening, not a security boundary; review provider endpoints and
+  other credential-bearing fields before pulling.
+- A Config ID and password do not stop a malicious user with shared S3 write
+  credentials from issuing a direct PUT. For real multi-user isolation, scope
+  IAM credentials to `users/<config-id>/*` or use an authenticated backend.
+
+## Migration
+
+The 0.4.0 format uses UUID Config IDs and authenticated v3 payloads. The single
+configured test record was migrated to a new UUID namespace; the old remote
+object was left untouched. Existing installations should re-run `/sync auth`,
+choose the desired Config ID explicitly, and push once from a trusted machine.
+Do not expect old free-form prefixes or v2 snapshots to remain readable.
 
 ## Development
 
-- `npm run check` — typecheck (`tsc`, noEmit)
-- `npm test` — unit + integration + e2e tests (98 tests; Node native TS stripping)
-- `pi -e ./extensions/sync-mini/index.ts` — run against a real pi instance
-- `node probe-roundtrip.ts` / `node probe-diff.ts` — real-bucket manual probes
-  (read-only; print no secrets)
+```
+npm run check   # TypeScript, no emit
+npm test        # unit + fake-S3 integration + end-to-end tests
+node probe-roundtrip.ts  # real-provider write/verify/apply-to-temp probe
+node probe-diff.ts       # real-provider read-only verified diff probe
+```
 
-Modules: `batch.ts` (collection/hashing/metadata), `views.ts` (sync-view
-filters + merge helpers), `crypto.ts` (envelope), `s3.ts` (SigV4 + client),
-`config.ts` (schema/IO/obfuscation), `sync.ts` (orchestration + merge-on-pull),
-`diff.ts` (per-file diff + secret masking), `index.ts` (commands + startup hook).
+The probes use the configured provider and saved password, print no secrets,
+and apply round-trip output only to a temporary directory. The fake S3 server
+independently checks received paths/signatures and can simulate ETag and
+conditional-write behavior.

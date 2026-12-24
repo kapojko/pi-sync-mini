@@ -1,6 +1,6 @@
 /**
  * Config batch collection, hashing, payload (de)serialization, and S3
- * metadata build/parse — PLAN.md §3–§6 (0.3.0 curated scope).
+ * metadata build/parse — PLAN.md §3–§6 (0.4.0 curated scope).
  *
  * The batch is a FIXED set of pi-owned files (no wildcard scan): everything
  * syncs through per-file sync views (views.ts) — volatile/machine-local
@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { computeView } from "./views.ts";
 
-// ── Batch definition (PLAN.md §3, 0.3.0 curated scope) ───────────────────
+// ── Batch definition (PLAN.md §3, 0.4.0 curated scope) ───────────────────
 
 /**
  * The complete sync batch — pi's own config files only. Extension root
@@ -68,13 +68,22 @@ function byPath(a: BatchFile, b: BatchFile): number {
 }
 
 /**
- * Collect the config batch from `agentDir` (PLAN.md §3, 0.3.0).
+ * Collect the config batch from `agentDir` (PLAN.md §3, 0.4.0).
  * Deterministic: results sorted by path; each file stored as its sync view.
- * The required file (settings.json) must exist AND parse; optional files are
- * skipped when absent OR unparseable (a broken optional file must not block
- * the rest — it simply does not sync until repaired).
+ * The required file (settings.json) must exist AND parse. Optional files are
+ * skipped only when absent; unreadable or malformed present files abort the
+ * batch instead of silently producing an incomplete snapshot.
  */
-export async function collectBatch(agentDir: string): Promise<BatchFile[]> {
+export interface CollectBatchOptions {
+	/** Pull-side repair mode: skip malformed optional files so applyPayload can
+	 * replace them with a warning. Read errors still abort. */
+	skipBrokenOptional?: boolean;
+}
+
+export async function collectBatch(
+	agentDir: string,
+	opts: CollectBatchOptions = {},
+): Promise<BatchFile[]> {
 	const files: BatchFile[] = [];
 
 	for (const path of FIXED_FILES) {
@@ -83,18 +92,21 @@ export async function collectBatch(agentDir: string): Promise<BatchFile[]> {
 		try {
 			raw = await readFile(join(agentDir, path), "utf8");
 		} catch (err) {
-			if (!required) continue; // optional: absent
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				if (!required) continue; // optional: absent
+				throw new Error(`required batch file missing: ${path} (${(err as Error).message})`);
+			}
 			throw new Error(
-				`required batch file missing: ${path} (${(err as Error).message})`,
+				`${required ? "required" : "optional"} batch file unreadable: ${path} — ${(err as Error).message}`,
 			);
 		}
 		let view;
 		try {
 			view = computeView(path, raw);
 		} catch (err) {
-			if (!required) continue; // optional: unparseable → does not sync
+			if (!required && opts.skipBrokenOptional) continue;
 			throw new Error(
-				`required batch file unreadable: ${path} — ${(err as Error).message}`,
+				`${required ? "required" : "optional"} batch file unreadable: ${path} — ${(err as Error).message}`,
 			);
 		}
 		files.push({
@@ -111,8 +123,8 @@ export async function collectBatch(agentDir: string): Promise<BatchFile[]> {
 }
 
 /**
- * Combined batch hash (PLAN.md §4) — the sync-verdict source of truth:
- * sha256("pi-sync-batch-v1\n" + sorted "path:sha256\n" lines).
+ * Combined batch hash (PLAN.md §4) — the authenticated payload hash:
+ * sha256("pi-sync-batch-v2\n" + sorted "path:sha256\n" lines).
  */
 export function batchHash(files: BatchFile[]): string {
 	const lines = [...files].sort(byPath).map((f) => `${f.path}:${f.sha256}`).join("\n");
@@ -122,7 +134,9 @@ export function batchHash(files: BatchFile[]): string {
 // ── Payload (de)serialization (PLAN.md §5) ───────────────────────────────
 
 export interface SyncPayload {
-	v: 2;
+	v: 3;
+	/** Authenticated combined hash; plaintext S3 metadata is only a hint. */
+	hash: string;
 	/** Sync-view contents, keyed by batch path. */
 	files: Record<string, string>;
 	/** Push-side filter report (dotted paths per file) — diff annotation sugar. */
@@ -130,8 +144,12 @@ export interface SyncPayload {
 }
 
 export function serializePayload(files: BatchFile[]): string {
-	const payload: SyncPayload = { v: 2, files: {} };
-	const filtered: Record<string, string[]> = {};
+	const payload: SyncPayload = {
+		v: 3,
+		hash: batchHash(files),
+		files: Object.create(null) as Record<string, string>,
+	};
+	const filtered: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
 	for (const f of files) {
 		payload.files[f.path] = f.content;
 		if (f.filtered && f.filtered.length > 0) filtered[f.path] = f.filtered;
@@ -140,22 +158,23 @@ export function serializePayload(files: BatchFile[]): string {
 	return JSON.stringify(payload);
 }
 
-/** Parse + shape-validate a decrypted payload (review #13: shape errors are
- *  reported as shape errors, not blamed on the password). v1 (pre-0.3.0
- *  wildcard scope) is rejected with an actionable message — no compatibility
- *  layer; re-push from the source machine. */
+/** Parse + shape-validate a decrypted v3 payload. Legacy snapshots are
+ * intentionally rejected; the single test record is migrated separately. */
 export function parsePayload(json: string): SyncPayload {
 	const obj: unknown = JSON.parse(json);
 	if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
 		throw new Error("payload: not an object");
 	}
-	const p = obj as { v?: unknown; files?: unknown; filtered?: unknown };
-	if (p.v !== 2) {
+	const p = obj as { v?: unknown; hash?: unknown; files?: unknown; filtered?: unknown };
+	if (p.v !== 3) {
 		throw new Error(
-			p.v === 1
-				? "payload: snapshot uses the pre-0.3.0 scope (v1) — run /sync out on the source machine to re-push"
+			p.v === 1 || p.v === 2
+				? `payload: legacy v${String(p.v)} snapshot is not supported — run /sync out on the source machine to re-push`
 				: `payload: unsupported version ${String(p.v)}`,
 		);
+	}
+	if (typeof p.hash !== "string" || !/^[0-9a-f]{64}$/i.test(p.hash)) {
+		throw new Error("payload: authenticated hash missing or malformed");
 	}
 	if (typeof p.files !== "object" || p.files === null || Array.isArray(p.files)) {
 		throw new Error("payload: files map missing");
@@ -168,6 +187,9 @@ export function parsePayload(json: string): SyncPayload {
 			throw new Error("payload: filtered map malformed");
 		}
 		for (const [k, val] of Object.entries(p.filtered as Record<string, unknown>)) {
+			if (!FIXED_SET.has(k) || !Object.prototype.hasOwnProperty.call(p.files, k)) {
+				throw new Error(`payload: filtered entry for unknown file ${k}`);
+			}
 			if (!Array.isArray(val) || val.some((x) => typeof x !== "string")) {
 				throw new Error(`payload: filtered entries for ${k} malformed`);
 			}
@@ -178,12 +200,15 @@ export function parsePayload(json: string): SyncPayload {
 
 /**
  * Validate decrypted payload paths BEFORE writing (PLAN §8 write safety).
- * 0.3.0: membership in the curated batch is the whole check — any path
+ * 0.4.0: membership in the curated batch is the whole check — any path
  * outside the four pi-owned files (traversal, subfolders, drive letters,
  * excluded names, pi-sync-mini.json itself, arbitrary new files) is
  * rejected. GCM already authenticates; this is defense in depth.
  */
 export function validatePayloadPaths(files: Record<string, string>): void {
+	if (!Object.prototype.hasOwnProperty.call(files, REQUIRED_FILE)) {
+		throw new Error(`payload: required ${REQUIRED_FILE} is missing`);
+	}
 	for (const p of Object.keys(files)) {
 		if (!FIXED_SET.has(p)) {
 			throw new Error(`payload: path not in sync batch: ${p}`);
@@ -191,11 +216,46 @@ export function validatePayloadPaths(files: Record<string, string>): void {
 	}
 }
 
+export interface VerifiedPayload {
+	payload: SyncPayload;
+	files: BatchFile[];
+	hash: string;
+}
+
+/** Verify the hash inside the authenticated payload, then optionally check
+ * the plaintext HEAD/GET metadata as a consistency hint. */
+export function verifyPayload(payload: SyncPayload, expectedHash?: string): VerifiedPayload {
+	validatePayloadPaths(payload.files);
+	const files: BatchFile[] = Object.entries(payload.files).map(([path, content]) => {
+		const normalized = normalizeText(content);
+		return {
+			path,
+			content: normalized,
+			sha256: sha256Hex(normalized),
+			size: Buffer.byteLength(normalized, "utf8"),
+		};
+	});
+	const recomputed = batchHash(files);
+	if (payload.hash.toLowerCase() !== recomputed) {
+		throw new Error(
+			`payload hash mismatch — authenticated hash ${payload.hash.slice(0, 16)}…, ` +
+				`recomputed ${recomputed.slice(0, 16)}…`,
+		);
+	}
+	if (expectedHash && expectedHash.toLowerCase() !== recomputed) {
+		throw new Error(
+			`payload hash mismatch — remote metadata ${expectedHash.slice(0, 16)}…, ` +
+				`authenticated payload ${recomputed.slice(0, 16)}…`,
+		);
+	}
+	return { payload, files, hash: recomputed };
+}
+
 // ── S3 user metadata (PLAN.md §6) ────────────────────────────────────────
 
 /** Plaintext remote summary carried in `x-amz-meta-*` headers (no body). */
 export interface SyncMetadata {
-	hash: string; // combined batch hash — sync-verdict source of truth
+	hash: string; // combined batch hash — plaintext consistency hint only
 	created: string; // ISO-8601 push time
 	machine: string; // machine alias (decoded)
 	piver: string; // pi version
@@ -247,7 +307,8 @@ export function buildMetadata(opts: {
 /**
  * Parse metadata from response headers (record of header name → value; the
  * s3 layer adapts fetch Headers to this). Returns null when absent or
- * malformed (no valid `hash`) — callers treat that as "no remote snapshot".
+ * malformed (no valid `hash`) — callers must distinguish an existing object
+ * with invalid metadata from a 404; metadata is only a consistency hint.
  */
 export function parseMetadata(headers: Record<string, string>): SyncMetadata | null {
 	const lower: Record<string, string> = {};

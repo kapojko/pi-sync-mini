@@ -1,25 +1,14 @@
 /**
- * Sync orchestration: push preparation and payload application — PLAN.md §8.
+ * Sync orchestration: push preparation and transactional payload application.
  *
- * Split so the network layer (index.ts) stays thin and the critical safety
- * logic here is pure fs+crypto, fully testable without S3:
- *
- * - preparePush: collect batch (sync views) → serialize → encrypt → metadata.
- * - applyPayload: validate → verify hash → backup → MERGE remote views into
- *   the local real files → atomic write (0.3.0 merge semantics).
- *
- * Write safety (review #3/#6): payload paths must be batch members, the
- * recomputed view hash must equal the remote metadata hash BEFORE anything
- * is written, writes are temp+rename atomic, backups keep last 5.
- *
- * Merge semantics (0.3.0): the remote payload carries sync VIEWS; the local
- * real file keeps whatever the views filter out (settings ignored keys,
- * `*local*` entries, OAuth credentials, local-only api keys). A broken local
- * settings.json aborts the whole pull before any write; broken optional
- * files are replaced with the view + warning.
+ * Pushes collect one immutable batch for both confirmation and upload. Pulls
+ * verify the authenticated payload, prepare every merged file in memory, back
+ * up originals, stage all temporary files, and roll back committed files if a
+ * later rename fails. A process crash can still leave a partially committed
+ * batch; the plaintext backup directory is the recovery point.
  */
 import {
-	access,
+	chmod,
 	mkdir,
 	open,
 	readFile,
@@ -29,16 +18,15 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import {
 	batchHash,
 	buildMetadata,
 	collectBatch,
-	normalizeText,
 	parsePayload,
 	REQUIRED_FILE,
 	serializePayload,
-	sha256Hex,
-	validatePayloadPaths,
+	verifyPayload,
 	type BatchFile,
 } from "./batch.ts";
 import { encryptBlob } from "./crypto.ts";
@@ -52,10 +40,12 @@ import {
 /** How many timestamped backup dirs to keep (PLAN §8; prune on write). */
 export const BACKUP_KEEP = 5;
 
-// ── Push preparation (no network) ────────────────────────────────────────
+// ── Push preparation (no network) ───────────────────────────────────────
 
 export interface PreparePushOptions {
 	agentDir: string;
+	/** Optional pre-collected batch, used to keep confirmation and upload identical. */
+	files?: BatchFile[];
 	password: string;
 	machine: string;
 	piver: string;
@@ -71,7 +61,7 @@ export interface PreparePushResult {
 }
 
 export async function preparePush(opts: PreparePushOptions): Promise<PreparePushResult> {
-	const files = await collectBatch(opts.agentDir);
+	const files = opts.files ?? (await collectBatch(opts.agentDir));
 	const hash = batchHash(files);
 	const payload = serializePayload(files);
 	const blob = await encryptBlob(payload, opts.password);
@@ -85,14 +75,13 @@ export async function preparePush(opts: PreparePushOptions): Promise<PreparePush
 	return { blob, metadata, batchHash: hash, fileCount: files.length };
 }
 
-// ── Payload application (no network) ─────────────────────────────────────
+// ── Payload application (no network) ────────────────────────────────────
 
 export interface ApplyPayloadOptions {
 	agentDir: string;
 	payloadJson: string;
-	/** Remote metadata batch hash — the recomputed hash must match exactly
-	 *  (catches a push landing mid-pull or a wrong blob; review #3). */
-	expectedHash: string;
+	/** Optional plaintext HEAD/GET metadata hash, checked as a consistency hint. */
+	expectedHash?: string;
 	/** Backup replaced files first (keep last BACKUP_KEEP). Default true. */
 	backup?: boolean;
 }
@@ -106,11 +95,12 @@ export interface ApplyPayloadResult {
 	warnings: string[];
 }
 
-/** Local real-file state during a pull (pre-pass result). */
+/** Local real-file state during a pull (pre-pass result). Raw text is retained
+ * for rollback even when backup creation is disabled. */
 type LocalFile =
 	| { kind: "absent" }
-	| { kind: "parsed"; value: unknown }
-	| { kind: "broken" };
+	| { kind: "parsed"; value: unknown; raw: string }
+	| { kind: "broken"; raw: string };
 
 function isObjectLike(v: unknown): v is Record<string, unknown> {
 	return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -120,22 +110,23 @@ async function readLocal(agentDir: string, path: string): Promise<LocalFile> {
 	let raw: string;
 	try {
 		raw = await readFile(join(agentDir, path), "utf8");
-	} catch {
-		return { kind: "absent" };
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
+		throw new Error(`cannot read local ${path}: ${(err as Error).message}`);
 	}
 	try {
-		return { kind: "parsed", value: JSON.parse(raw) };
+		const value: unknown = JSON.parse(raw);
+		if (typeof value !== "object" || value === null || Array.isArray(value)) {
+			return { kind: "broken", raw };
+		}
+		return { kind: "parsed", value, raw };
 	} catch {
-		return { kind: "broken" };
+		return { kind: "broken", raw };
 	}
 }
 
-/**
- * Merge the remote view into the local real file. Returns the canonical
- * content to write. `extra` = the local parts the view would filter out
- * (ignored/local/OAuth entries) — preserved via deepMerge; auth.json also
- * keeps local-only api_key entries (overwrite-only decision, 0.3.0).
- */
+/** Merge one remote view into its local real file. All calls complete before
+ * any backup or write, so malformed remote JSON cannot cause partial output. */
 function mergeView(path: string, viewContent: string, local: LocalFile, warnings: string[]): string {
 	let viewObj: unknown;
 	try {
@@ -155,45 +146,35 @@ function mergeView(path: string, viewContent: string, local: LocalFile, warnings
 	}
 
 	const extra = keepFilteredParts(path, local.value);
-	let merged = deepMerge(viewObj, isObjectLike(extra) ? extra : {});
-	if (path === "auth.json") {
-		// local-only api_key entries survive (remote api keys won above)
-		if (isObjectLike(local.value)) {
-			for (const [k, v] of Object.entries(local.value)) {
-				if (isApiKeyEntry(v) && !(k in merged)) merged[k] = v;
+	const merged = deepMerge(viewObj, isObjectLike(extra) ? extra : {});
+	if (path === "auth.json" && isObjectLike(local.value)) {
+		// Local-only API keys survive; remote API keys win shared names.
+		for (const [k, v] of Object.entries(local.value)) {
+			if (isApiKeyEntry(v) && !Object.prototype.hasOwnProperty.call(merged, k)) {
+				Object.defineProperty(merged, k, {
+					value: v,
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				});
 			}
 		}
 	}
 	return canonicalize(merged);
 }
 
+interface PreparedFile {
+	path: string;
+	content: string;
+	local: LocalFile;
+}
+
 export async function applyPayload(opts: ApplyPayloadOptions): Promise<ApplyPayloadResult> {
 	const payload = parsePayload(opts.payloadJson);
-	validatePayloadPaths(payload.files); // rejects BEFORE any hashing/writing
+	const verified = verifyPayload(payload, opts.expectedHash);
+	const files = [...verified.files].sort((a, b) => a.path.localeCompare(b.path));
 
-	// Recompute the combined hash from the payload (contents re-normalized
-	// defensively — idempotent for well-formed pushes).
-	const files: BatchFile[] = Object.entries(payload.files).map(([path, content]) => {
-		const normalized = normalizeText(content);
-		return {
-			path,
-			content: normalized,
-			sha256: sha256Hex(normalized),
-			size: Buffer.byteLength(normalized, "utf8"),
-		};
-	});
-	const recomputed = batchHash(files);
-	if (recomputed !== opts.expectedHash.toLowerCase()) {
-		throw new Error(
-			`payload hash mismatch — expected ${opts.expectedHash.slice(0, 16)}…, ` +
-				`got ${recomputed.slice(0, 16)}… (remote changed mid-pull or blob is wrong); ` +
-				`nothing written`,
-		);
-	}
-
-	// Pre-pass: read + parse local real files BEFORE anything is written. A
-	// broken settings.json (required file) aborts the whole pull; broken
-	// optional files are noted and replaced with the view later.
+	// Read and parse every local file before creating backups or writing.
 	const locals = new Map<string, LocalFile>();
 	for (const f of files) {
 		const local = await readLocal(opts.agentDir, f.path);
@@ -205,61 +186,129 @@ export async function applyPayload(opts: ApplyPayloadOptions): Promise<ApplyPayl
 		locals.set(f.path, local);
 	}
 
-	const paths = files.map((f) => f.path).sort();
-	const backupDir = opts.backup === false ? null : await backupExisting(opts.agentDir, paths);
-
+	// Prepare all output in memory. This catches malformed remote views before
+	// the backup/write phase and makes the commit phase a simple rename loop.
 	const warnings: string[] = [];
-	for (const f of files) {
-		const content = mergeView(f.path, f.content, locals.get(f.path) as LocalFile, warnings);
-		// auth.json gets 0600 AT CREATION (review #6); others default mode.
-		const mode = f.path === "auth.json" ? 0o600 : undefined;
-		await atomicWrite(join(opts.agentDir, f.path), content, mode);
-	}
+	const prepared: PreparedFile[] = files.map((f) => ({
+		path: f.path,
+		content: mergeView(f.path, f.content, locals.get(f.path) as LocalFile, warnings),
+		local: locals.get(f.path) as LocalFile,
+	}));
+	const paths = prepared.map((f) => f.path);
+	const backupDir =
+		opts.backup === false ? null : await backupExisting(opts.agentDir, prepared);
+	await writeBatch(opts.agentDir, prepared);
 	return { written: paths, backupDir, warnings };
 }
 
-// ── Write helpers ────────────────────────────────────────────────────────
+// ── Write helpers ───────────────────────────────────────────────────────
 
-/** Temp file + rename: a crash can never leave a half-written config. */
+/** Write one file through a unique, exclusive temp file and rename it. */
 async function atomicWrite(path: string, content: string, mode?: number): Promise<void> {
-	const tmp = `${path}.pisync-tmp`;
-	const handle = await open(tmp, "w", mode);
+	const tmp = `${path}.${randomUUID()}.pisync-tmp`;
 	try {
-		await handle.writeFile(content, "utf8");
-		await handle.sync();
-	} finally {
-		await handle.close();
+		const handle = await open(tmp, "wx", mode);
+		try {
+			await handle.writeFile(content, "utf8");
+			await handle.sync();
+			if (mode !== undefined && process.platform !== "win32") await handle.chmod(mode);
+		} finally {
+			await handle.close();
+		}
+		await rename(tmp, path);
+	} catch (err) {
+		await rm(tmp, { force: true }).catch(() => {});
+		throw err;
 	}
-	await rename(tmp, path);
 }
 
-/**
- * Copy existing files (that are about to be replaced) into
- * .sync-mini-backup/<timestamp>/ (dir 0700, files 0600 — they contain
- * plaintext auth.json secrets). Keeps the last BACKUP_KEEP dirs.
- * Returns null when nothing existed to back up.
- */
-async function backupExisting(agentDir: string, paths: string[]): Promise<string | null> {
-	const existing: string[] = [];
-	for (const p of paths) {
-		try {
-			await access(join(agentDir, p));
-			existing.push(p);
-		} catch {
-			// absent → nothing to back up for this path
+interface StagedFile {
+	entry: PreparedFile;
+	target: string;
+	tmp: string;
+	committed: boolean;
+}
+
+/** Stage every output first, then rename. If a rename fails, restore all
+ * already committed files from the raw pre-pass contents. */
+async function writeBatch(agentDir: string, entries: PreparedFile[]): Promise<void> {
+	const staged: StagedFile[] = [];
+	const committed: StagedFile[] = [];
+	try {
+		for (const entry of entries) {
+			const target = join(agentDir, entry.path);
+			const item: StagedFile = {
+				entry,
+				target,
+				tmp: `${target}.${randomUUID()}.pisync-tmp`,
+				committed: false,
+			};
+			staged.push(item);
+			const mode = entry.path === "auth.json" ? 0o600 : undefined;
+			const handle = await open(item.tmp, "wx", mode);
+			try {
+				await handle.writeFile(entry.content, "utf8");
+				await handle.sync();
+				if (mode !== undefined && process.platform !== "win32") await handle.chmod(mode);
+			} finally {
+				await handle.close();
+			}
+		}
+		for (const item of staged) {
+			await rename(item.tmp, item.target);
+			item.committed = true;
+			committed.push(item);
+		}
+	} catch (err) {
+		const rollbackErrors: string[] = [];
+		for (const item of [...committed].reverse()) {
+			try {
+				if (item.entry.local.kind === "absent") {
+					await rm(item.target, { force: true });
+				} else {
+					await atomicWrite(
+						item.target,
+						item.entry.local.raw,
+						item.entry.path === "auth.json" ? 0o600 : undefined,
+					);
+				}
+			} catch (rollbackErr) {
+				rollbackErrors.push(`${item.entry.path}: ${(rollbackErr as Error).message}`);
+			}
+		}
+		if (rollbackErrors.length > 0) {
+			throw new Error(
+				`${(err as Error).message}; rollback also failed for ${rollbackErrors.join("; ")}`,
+			);
+		}
+		throw err;
+	} finally {
+		for (const item of staged) {
+			if (!item.committed) await rm(item.tmp, { force: true }).catch(() => {});
 		}
 	}
-	if (existing.length === 0) return null;
+}
 
+/** Copy existing files into a unique, private backup directory. */
+async function backupExisting(agentDir: string, entries: PreparedFile[]): Promise<string | null> {
+	if (!entries.some((e) => e.local.kind !== "absent")) return null;
 	const backupRoot = join(agentDir, ".sync-mini-backup");
-	// ISO-8601 with separators stripped: lexicographically sortable = chronological
-	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
 	const dir = join(backupRoot, stamp);
-
 	await mkdir(dir, { recursive: true, mode: 0o700 });
-	for (const p of existing) {
-		const content = await readFile(join(agentDir, p), "utf8");
-		await writeFile(join(dir, p), content, { encoding: "utf8", mode: 0o600 });
+	if (process.platform !== "win32") {
+		await chmod(backupRoot, 0o700);
+		await chmod(dir, 0o700);
+	}
+	for (const entry of entries) {
+		if (entry.local.kind === "absent") continue;
+		const backupPath = join(dir, entry.path);
+		await writeFile(backupPath, entry.local.raw, {
+			encoding: "utf8",
+			mode: 0o600,
+			flag: "wx",
+		});
+		if (process.platform !== "win32") await chmod(backupPath, 0o600);
 	}
 	await pruneBackups(backupRoot);
 	return dir;
@@ -269,10 +318,7 @@ async function pruneBackups(backupRoot: string): Promise<void> {
 	let names: string[];
 	try {
 		const entries = await readdir(backupRoot, { withFileTypes: true });
-		names = entries
-			.filter((e) => e.isDirectory())
-			.map((e) => e.name)
-			.sort();
+		names = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
 	} catch {
 		return;
 	}

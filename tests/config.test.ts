@@ -14,7 +14,9 @@ import {
 	osName,
 	isConfigured,
 	loadSyncConfig,
-	normalizePrefix,
+	configPrefix,
+	generateConfigId,
+	normalizeConfigId,
 	obfuscatePassword,
 	saveSyncConfig,
 	validateSyncConfig,
@@ -32,13 +34,14 @@ test("validateSyncConfig: defaults + normalization", () => {
 	const cfg = validateSyncConfig({
 		endpoint: "https://S3.Example.com:443/",
 		bucket: "mybucket",
-		prefix: "/pi-config/yuryk/",
+		configId: "123e4567-e89b-42d3-a456-426614174000",
 		accessKeyId: "AK",
 		secretAccessKey: "SK",
 	});
 	assert.equal(cfg.endpoint, "https://s3.example.com"); // default port stripped, host lowered
 	assert.equal(cfg.region, "us-east-1"); // default
-	assert.equal(cfg.prefix, "pi-config/yuryk"); // slash-trimmed
+	assert.equal(cfg.configId, "123e4567-e89b-42d3-a456-426614174000");
+	assert.equal(configPrefix(cfg.configId), "users/123e4567-e89b-42d3-a456-426614174000");
 	assert.equal(cfg.machine, defaultMachineAlias()); // <hostname>_<os> default
 	assert.ok(isConfigured(cfg));
 });
@@ -64,12 +67,12 @@ test("validateSyncConfig: empty/partial config → not configured (cleared state
 	assert.ok(!isConfigured(cfg));
 });
 
-test("validateSyncConfig: rejects bad endpoint / prefix / bucket / types", () => {
-	const base = { bucket: "b", prefix: "p", accessKeyId: "a", secretAccessKey: "s" };
+test("validateSyncConfig: rejects bad endpoint / Config ID / bucket / types", () => {
+	const base = { bucket: "b", configId: "123e4567-e89b-42d3-a456-426614174000", accessKeyId: "a", secretAccessKey: "s" };
 	assert.throws(() => validateSyncConfig({ ...base, endpoint: "ftp://x" }), /http\(s\)/);
 	assert.throws(
-		() => validateSyncConfig({ ...base, endpoint: "https://x.com", prefix: "a/../b" }),
-		/prefix segment/,
+		() => validateSyncConfig({ ...base, endpoint: "https://x.com", configId: "a/../b" }),
+		/Config ID/,
 	);
 	assert.throws(
 		() => validateSyncConfig({ ...base, endpoint: "https://x.com", bucket: "bad bucket!" }),
@@ -81,12 +84,13 @@ test("validateSyncConfig: rejects bad endpoint / prefix / bucket / types", () =>
 	);
 });
 
-test("normalizePrefix: trims slashes, rejects dot segments", () => {
-	assert.equal(normalizePrefix("/a/b/"), "a/b");
-	assert.equal(normalizePrefix("  x  "), "x");
-	assert.equal(normalizePrefix(""), "");
-	assert.throws(() => normalizePrefix(".."), /prefix segment/);
-	assert.throws(() => normalizePrefix("a/./b"), /prefix segment/);
+test("Config IDs: generated UUIDs, normalized input, users/<id> prefixes", () => {
+	const id = generateConfigId();
+	assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+	assert.equal(normalizeConfigId(id.toUpperCase()), id);
+	assert.equal(configPrefix(id), `users/${id}`);
+	assert.throws(() => normalizeConfigId("not-a-uuid"), /Config ID/);
+	assert.throws(() => normalizeConfigId("a/../b"), /Config ID/);
 });
 
 test("load/save/delete roundtrip on a temp path", async () => {
@@ -98,7 +102,7 @@ test("load/save/delete roundtrip on a temp path", async () => {
 		const cfg = validateSyncConfig({
 			endpoint: "https://s3.example.com",
 			bucket: "b",
-			prefix: "p",
+			configId: "123e4567-e89b-42d3-a456-426614174000",
 			accessKeyId: "AK",
 			secretAccessKey: "SK",
 			machine: "testbox",
@@ -119,7 +123,7 @@ test("load/save/delete roundtrip on a temp path", async () => {
 			...cfg,
 			endpoint: "",
 			bucket: "",
-			prefix: "",
+			configId: "",
 			accessKeyId: "",
 			secretAccessKey: "",
 		});
@@ -145,7 +149,7 @@ test("loadSyncConfig: malformed JSON → clear error; malformed lastSync dropped
 		const valid = {
 			endpoint: "https://x.com",
 			bucket: "b",
-			prefix: "p",
+			configId: "123e4567-e89b-42d3-a456-426614174000",
 			accessKeyId: "a",
 			secretAccessKey: "s",
 		};

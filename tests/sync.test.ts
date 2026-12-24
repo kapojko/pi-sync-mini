@@ -33,7 +33,7 @@ async function makeAgentDir(files: Record<string, string>): Promise<string> {
 	return dir;
 }
 
-/** Valid v2 payload (sync views) + matching batch hash from a source dir. */
+/** Valid authenticated v3 payload (sync views) + matching batch hash. */
 async function payloadFrom(agentDir: string): Promise<{ payloadJson: string; hash: string }> {
 	const files = await collectBatch(agentDir);
 	return { payloadJson: serializePayload(files), hash: batchHash(files) };
@@ -76,7 +76,7 @@ test("preparePush: blob carries views (no volatile/OAuth/local), hash matches ba
 		assert.equal(prep.batchHash, batchHash(files));
 
 		const payload = parsePayload(await decryptBlob(prep.blob, PW));
-		assert.equal(payload.v, 2);
+		assert.equal(payload.v, 3);
 		const settingsView = JSON.parse(payload.files["settings.json"]);
 		assert.deepEqual(Object.keys(settingsView).sort(), ["packages"]);
 		const authView = JSON.parse(payload.files["auth.json"]);
@@ -299,7 +299,7 @@ test("applyPayload: hash mismatch → throws, nothing written (review #3)", asyn
 	}
 });
 
-test("applyPayload: v1 payload rejected with scope message", async () => {
+test("applyPayload: legacy v1 payload rejected with scope message", async () => {
 	const tgt = await makeAgentDir({ "settings.json": "{}\n" });
 	try {
 		await assert.rejects(
@@ -309,7 +309,7 @@ test("applyPayload: v1 payload rejected with scope message", async () => {
 					payloadJson: JSON.stringify({ v: 1, files: { "settings.json": "{}" } }),
 					expectedHash: "a".repeat(64),
 				}),
-			/pre-0\.3\.0 scope/,
+			/legacy v1.*\/sync out/,
 		);
 	} finally {
 		await rm(tgt, { recursive: true, force: true });
@@ -320,12 +320,20 @@ test("applyPayload: hostile payload paths rejected before any write", async () =
 	const tgt = await makeAgentDir({ "settings.json": "{}\n" });
 	try {
 		for (const p of ["proxy-mini.json", "pi-sync-mini.json", "../evil.json", "sub/inner.json"]) {
+			const hostile = [
+				{ path: "settings.json", content: "{}\n" },
+				{ path: p, content: "x" },
+			].map((f) => ({
+				...f,
+				sha256: sha256Hex(f.content),
+				size: Buffer.byteLength(f.content),
+			}));
 			await assert.rejects(
 				() =>
 					applyPayload({
 						agentDir: tgt,
-						payloadJson: JSON.stringify({ v: 2, files: { "settings.json": "{}", [p]: "x" } }),
-						expectedHash: "a".repeat(64),
+						payloadJson: serializePayload(hostile),
+						expectedHash: batchHash(hostile),
 					}),
 				/not in sync batch/,
 			);
@@ -349,7 +357,11 @@ test("applyPayload: CRLF payload content normalized on write, hash still matches
 				size: Buffer.byteLength(normalized),
 			},
 		]);
-		const payloadJson = JSON.stringify({ v: 2, files: { "settings.json": content } });
+		const payloadJson = JSON.stringify({
+			v: 3,
+			hash: expected,
+			files: { "settings.json": content },
+		});
 
 		const result = await applyPayload({
 			agentDir: tgt,

@@ -1,35 +1,17 @@
 /**
  * Real-remote diff probe (manual tool, NOT part of the extension).
  *
- * Runs the exact /sync diff data path against the configured provider and
- * the REAL agent dir — STRICTLY READ-ONLY, nothing is written anywhere, no
- * prompts (the saved password is used once; /sync diff would prompt ≤3 times
- * instead). The remote/local state is unpredictable by design, so EVERY
- * branch is handled explicitly:
- *
- *   not configured        → message, exit 2
- *   no saved password     → message, exit 2 (cmdDiff would prompt)
- *   no remote snapshot    → message, exit 2
- *   hashes equal          → "identical" (short-circuit), exit 0
- *   wrong password        → DecryptError message, exit 2 (cmdDiff would prompt)
- *   payload hash mismatch → abort message, exit 1
- *   diverged              → HEAD/GET/decrypt/verify → diffBatches → renderDiff
- *
- * Prints NO secrets: keys/passwords are never printed; file contents appear
- * only via the shared maskSecrets fingerprints (same rendering as /sync diff).
+ * Strictly read-only: uses the saved password, always GETs/decrypts/verifies
+ * the authenticated payload (even when plaintext metadata equals the local
+ * hash), and renders through the same diff functions as /sync diff. Prints no
+ * passwords, keys, or raw file contents.
  *
  * Usage: node probe-diff.ts
  */
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { batchHash, collectBatch, parsePayload, verifyPayload } from "./extensions/sync-mini/batch.ts";
 import {
-	batchHash,
-	collectBatch,
-	normalizeText,
-	parsePayload,
-	sha256Hex,
-	type BatchFile,
-} from "./extensions/sync-mini/batch.ts";
-import {
+	configPrefix,
 	deobfuscatePassword,
 	defaultConfigPath,
 	isConfigured,
@@ -49,37 +31,31 @@ if (!cfg || !isConfigured(cfg)) {
 	process.exit(2);
 }
 const s = s3Settings(cfg);
-console.log(`target    : ${s.endpoint} / ${s.bucket} / ${s.prefix}/${SNAPSHOT_KEY} (region ${s.region})`);
+console.log(`target    : ${s.endpoint} / ${s.bucket} / ${configPrefix(cfg.configId)}/${SNAPSHOT_KEY} (region ${s.region})`);
 
-// 1. Local batch (cmdDiff step 1)
 const files = await collectBatch(agentDir);
 const localHash = batchHash(files);
 console.log(`local     : ${files.length} files · hash ${localHash.slice(0, 16)}…`);
 
-// 2. HEAD (cmdDiff step 2)
-const { meta } = await headObject(s, SNAPSHOT_KEY);
-if (!meta) {
+const head = await headObject(s, SNAPSHOT_KEY);
+if (head.status === 404) {
 	console.log("NO REMOTE SNAPSHOT — nothing to diff (use /sync out to create one)");
 	process.exit(2);
 }
+if (!head.meta) throw new Error("remote snapshot exists but metadata is missing or invalid");
 console.log(
-	`remote    : pushed ${meta.created || "?"} from ${meta.machine || "?"} · ${meta.filecount} files · hash ${meta.hash.slice(0, 16)}… (piver ${meta.piver || "?"}, syncv ${meta.syncv || "?"})`,
+	`remote    : pushed ${head.meta.created || "?"} from ${head.meta.machine || "?"} · ${head.meta.filecount} files · hash ${head.meta.hash.slice(0, 16)}… (piver ${head.meta.piver || "?"}, syncv ${head.meta.syncv || "?"})`,
 );
 
-// 3. Hash-equal short-circuit (cmdDiff step 3) — no GET, no password
-if (meta.hash === localHash) {
-	console.log("identical — hashes match, no differences (no password needed)");
-	process.exit(0);
-}
-
-// 4. GET + decrypt (cmdDiff step 4; probe uses the saved password once —
-//    the real command retries with prompts, which a probe cannot do)
 if (!cfg.passwordObf) {
 	console.log("NO SAVED PASSWORD — /sync diff would prompt interactively (probe aborts, exit 2)");
 	process.exit(2);
 }
 const get = await getObject(s, SNAPSHOT_KEY);
 if (!get.body) throw new Error("GET returned no body");
+if (!get.meta || get.meta.hash !== head.meta.hash) {
+	throw new Error("remote changed between HEAD and GET; no diff shown");
+}
 let plaintext: string;
 try {
 	plaintext = await decryptBlob(get.body, deobfuscatePassword(cfg.passwordObf));
@@ -94,9 +70,6 @@ try {
 	throw err;
 }
 
-// 5. Payload-hash verify (cmdDiff step 5 — same safety net as /sync in).
-//    A pre-0.3.0 (v1) snapshot is rejected here with the scope message —
-//    report it gracefully instead of crashing the probe.
 let payload;
 try {
 	payload = parsePayload(plaintext);
@@ -104,32 +77,17 @@ try {
 	console.log(`INCOMPATIBLE SNAPSHOT — ${(err as Error).message}`);
 	process.exit(2);
 }
-const remoteFiles: Record<string, string> = {};
-const verify: BatchFile[] = [];
-for (const [p, content] of Object.entries(payload.files)) {
-	const normalized = normalizeText(content);
-	remoteFiles[p] = normalized;
-	verify.push({
-		path: p,
-		content: normalized,
-		sha256: sha256Hex(normalized),
-		size: Buffer.byteLength(normalized, "utf8"),
-	});
-}
-const recomputed = batchHash(verify);
-if (recomputed !== meta.hash.toLowerCase()) {
-	console.error(
-		`PAYLOAD HASH MISMATCH — expected ${meta.hash.slice(0, 16)}…, got ${recomputed.slice(0, 16)}… ` +
-			`(remote changed mid-probe or blob is wrong); no diff shown`,
-	);
-	process.exit(1);
-}
-console.log(`decrypt   : ok (${Object.keys(payload.files).length} files), payload hash verified`);
+const verified = verifyPayload(payload, head.meta.hash);
+console.log(`decrypt   : ok (${verified.files.length} files), authenticated payload hash verified`);
+const remoteFiles: Record<string, string> = Object.create(null) as Record<string, string>;
+for (const f of verified.files) remoteFiles[f.path] = f.content;
 
-// 6. Diff + render — the EXACT rendering /sync diff shows
-const diff = diffBatches(files, remoteFiles, payload.filtered);
-console.log("");
-console.log(renderDiff(diff).join("\n"));
+if (verified.hash === localHash) {
+	console.log("identical — authenticated decrypted payload verified");
+} else {
+	const diff = diffBatches(files, remoteFiles, payload.filtered);
+	console.log("");
+	console.log(renderDiff(diff).join("\n"));
+}
 console.log("");
 console.log("PROBE OK — diff computed (read-only; nothing written)");
-process.exit(0);

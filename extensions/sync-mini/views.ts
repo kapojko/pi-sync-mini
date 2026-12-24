@@ -1,5 +1,5 @@
 /**
- * Sync views — curated per-file filters for the 0.3.0 batch (PLAN §3/§4).
+ * Sync views — curated per-file filters for the 0.4.0 batch (PLAN §3/§4).
  *
  * The batch is a fixed set of pi-owned files (settings/auth/keybindings/models).
  * Each file syncs through a "view": the raw content minus volatile and
@@ -57,6 +57,21 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** Build ordinary dictionaries while defining keys safely. JSON can contain
+ * an own "__proto__" key; assignment would otherwise change the prototype. */
+function dictionary(): Record<string, unknown> {
+	return {};
+}
+
+function setKey(out: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(out, key, {
+		value,
+		enumerable: true,
+		configurable: true,
+		writable: true,
+	});
+}
+
 /**
  * Is this key stripped by the view rules? `top` = key sits at the document
  * root (settings ignored keys and auth entry-type checks are top-level only;
@@ -83,8 +98,8 @@ export function canonicalize(value: unknown): string {
 	const sortDeep = (v: unknown): unknown => {
 		if (Array.isArray(v)) return v.map(sortDeep);
 		if (isPlainObject(v)) {
-			const out: Record<string, unknown> = {};
-			for (const k of Object.keys(v).sort()) out[k] = sortDeep(v[k]);
+			const out = dictionary();
+			for (const k of Object.keys(v).sort()) setKey(out, k, sortDeep(v[k]));
 			return out;
 		}
 		return v;
@@ -102,14 +117,24 @@ function walk(
 	filtered: string[] | null,
 ): unknown {
 	if (Array.isArray(value)) {
-		const mapped = value.map((v) => walk(path, v, prefix, false, mode, filtered));
-		// keep mode: drop entries with nothing preservable (e.g. arrays of
-		// primitives — filtering is on object keys, so they never hold parts)
-		const out = mode === "keep" ? mapped.filter((v) => v !== undefined) : mapped;
-		return mode === "keep" && out.length === 0 ? undefined : out;
+		if (mode === "keep") {
+			// Probe the view to determine whether this array contains any
+			// machine-local material. If it does, preserve the entire array;
+			// compacting or merging by index could attach it to the wrong item.
+			const probe: string[] = [];
+			const viewParts = value.map((v) => walk(path, v, prefix, false, "view", probe));
+			return probe.length > 0 || viewParts.some((v) => v === undefined) ? value : undefined;
+		}
+		const before = filtered?.length ?? 0;
+		const mapped = value.map((v) => walk(path, v, prefix, false, "view", filtered));
+		const hasFilteredParts =
+			(filtered?.length ?? 0) > before || mapped.some((v) => v === undefined);
+		// Never serialize an undefined array element as null. Dropping the
+		// whole array is safer than losing its ordering or local entries.
+		return hasFilteredParts ? undefined : mapped;
 	}
 	if (isPlainObject(value)) {
-		const out: Record<string, unknown> = {};
+		const out = dictionary();
 		let dropped = 0;
 		for (const [k, v] of Object.entries(value)) {
 			const drop = isFilteredKey(path, k, top, v);
@@ -120,15 +145,20 @@ function walk(
 					filtered?.push(dotted);
 					continue;
 				}
-				out[k] = walk(path, v, dotted, false, mode, filtered);
+				const walked = walk(path, v, dotted, false, mode, filtered);
+				if (walked === undefined) {
+					dropped++;
+				} else {
+					setKey(out, k, walked);
+				}
 			} else {
 				if (drop) {
 					// the whole entry is machine-local — keep it verbatim
-					out[k] = v;
+					setKey(out, k, v);
 				} else {
 					// recurse: deeper levels may hold filtered (local) parts
 					const sub = walk(path, v, dotted, false, mode, filtered);
-					if (sub !== undefined) out[k] = sub;
+					if (sub !== undefined) setKey(out, k, sub);
 				}
 			}
 		}
@@ -144,8 +174,9 @@ function walk(
 }
 
 /**
- * Compute the sync view for a batch file. Throws on invalid JSON (collectBatch
- * decides: required file → propagate, optional → skip).
+ * Compute the sync view for a batch file. Throws on invalid JSON or a
+ * non-object root; collectBatch decides whether a pull may repair an optional
+ * file or a push must abort.
  */
 export function computeView(path: string, raw: string): ViewResult {
 	let parsed: unknown;
@@ -153,6 +184,9 @@ export function computeView(path: string, raw: string): ViewResult {
 		parsed = JSON.parse(raw);
 	} catch (err) {
 		throw new Error(`${path}: invalid JSON — ${(err as Error).message}`);
+	}
+	if (!isPlainObject(parsed)) {
+		throw new Error(`${path}: root must be a JSON object`);
 	}
 	const filtered: string[] = [];
 	const view = walk(path, parsed, "", true, "view", filtered);
@@ -182,11 +216,13 @@ export function deepMerge(
 	base: Record<string, unknown>,
 	extra: Record<string, unknown>,
 ): Record<string, unknown> {
-	const out: Record<string, unknown> = { ...base };
+	const out = dictionary();
+	for (const [k, v] of Object.entries(base)) setKey(out, k, v);
 	for (const [k, v] of Object.entries(extra)) {
+		const has = Object.prototype.hasOwnProperty.call(out, k);
 		const b = out[k];
-		if (isPlainObject(b) && isPlainObject(v)) out[k] = deepMerge(b, v);
-		else if (!(k in out)) out[k] = v;
+		if (isPlainObject(b) && isPlainObject(v)) setKey(out, k, deepMerge(b, v));
+		else if (!has) setKey(out, k, v);
 	}
 	return out;
 }

@@ -1,15 +1,10 @@
 /**
- * Real-bucket round-trip probe (manual tool, NOT part of the extension).
+ * Real-provider round-trip probe (manual tool, NOT part of the extension).
  *
- * Full data path against the configured provider, using the REAL config:
- *   collect batch (sync views) → encrypt → PUT → HEAD (metadata) → GET →
- *   decrypt → verify hash → apply payload to a TEMP dir → compare views
- *   against the originals (0.3.0: views, not raw files — the temp dir
- *   starts empty, so merge = view as-is).
- *
- * The real agent dir is only READ here; the pull side applies to a temp dir
- * so live configs are never touched. Prints NO secrets (no keys, no password,
- * no file contents — only sizes, hashes, metadata).
+ * Uses the configured Config ID and saved password, collects one batch for
+ * confirmation/upload, verifies any existing remote before overwriting it,
+ * and applies the result only to a temporary directory. Prints no passwords,
+ * keys, or file contents.
  *
  * Usage: node probe-roundtrip.ts
  */
@@ -20,20 +15,25 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	batchHash,
 	collectBatch,
-	normalizeText,
 	parsePayload,
-	sha256Hex,
-	type BatchFile,
+	verifyPayload,
 } from "./extensions/sync-mini/batch.ts";
 import {
+	configPrefix,
 	deobfuscatePassword,
+	defaultConfigPath,
 	isConfigured,
 	loadSyncConfig,
 	s3Settings,
-	defaultConfigPath,
 } from "./extensions/sync-mini/config.ts";
 import { decryptBlob } from "./extensions/sync-mini/crypto.ts";
-import { getObject, headObject, putObject } from "./extensions/sync-mini/s3.ts";
+import {
+	getObject,
+	headObject,
+	isConditionalUnsupported,
+	isPreconditionFailed,
+	putObject,
+} from "./extensions/sync-mini/s3.ts";
 import { applyPayload, preparePush } from "./extensions/sync-mini/sync.ts";
 
 const agentDir = getAgentDir();
@@ -44,62 +44,76 @@ if (!cfg || !isConfigured(cfg)) throw new Error("pi-sync-mini is not configured"
 if (!cfg.passwordObf) throw new Error("password not saved — re-run /sync auth with 'remember'");
 const password = deobfuscatePassword(cfg.passwordObf); // used, never printed
 const s = s3Settings(cfg);
-console.log(`target    : ${s.endpoint} / ${s.bucket} / ${s.prefix}/snapshot.enc (region ${s.region})`);
+console.log(`target    : ${s.endpoint} / ${s.bucket} / ${configPrefix(cfg.configId)}/snapshot.enc (region ${s.region})`);
 
-// 1. Prepare (collect + encrypt + metadata) — same code path as /sync out
+// Collect once: this exact array is encrypted and compared below.
+const files = await collectBatch(agentDir);
 const prep = await preparePush({
 	agentDir,
+	files,
 	password,
 	machine: cfg.machine,
 	piver: "probe",
-	syncv: "0.3.0",
+	syncv: "0.4.0",
 });
 console.log(`batch     : ${prep.fileCount} files, hash ${prep.batchHash.slice(0, 16)}…, blob ${prep.blob.length} bytes`);
 
-// 2. PUT to the real bucket
-await putObject(s, prep.blob, { metadata: prep.metadata });
+const head = await headObject(s);
+const remoteExists = head.status === 200;
+if (remoteExists) {
+	if (!head.meta) throw new Error("remote metadata is invalid; refusing to overwrite");
+	const current = await getObject(s);
+	if (!current.body) throw new Error("remote changed during preflight");
+	if (current.meta?.hash !== head.meta.hash) throw new Error("remote changed during preflight");
+	try {
+		const oldPayload = parsePayload(await decryptBlob(current.body, password));
+		verifyPayload(oldPayload, head.meta.hash);
+	} catch {
+		throw new Error("remote exists but cannot be verified with the saved password; refusing to overwrite");
+	}
+}
+const strongEtag = remoteExists && head.etag && !head.etag.startsWith("W/") ? head.etag : null;
+if (remoteExists && !strongEtag) {
+	console.log("warning   : no strong ETag; verified remote will be replaced last-write-wins");
+}
+try {
+	await putObject(s, prep.blob, {
+		metadata: prep.metadata,
+		ifMatch: remoteExists ? strongEtag ?? undefined : undefined,
+		ifNoneMatch: remoteExists ? undefined : "*",
+	});
+} catch (err) {
+	if (isPreconditionFailed(err)) throw new Error("remote changed since preflight; nothing pushed");
+	if (!isConditionalUnsupported(err)) throw err;
+	console.log("warning   : conditional writes unsupported; retrying last-write-wins");
+	await putObject(s, prep.blob, { metadata: prep.metadata });
+}
 console.log("PUT       : ok");
 
-// 3. HEAD → metadata roundtrip (what /sync status uses for divergence)
-const head = await headObject(s);
-console.log(`HEAD      : ${head.status} meta=${JSON.stringify(head.meta)}`);
-if (!head.meta) throw new Error("no metadata on remote snapshot");
-if (head.meta.hash !== prep.batchHash) throw new Error("remote metadata hash ≠ local batch hash");
-
-// 4. GET → decrypt with the SAVED (obfuscated) password → hash verify
+const headAfter = await headObject(s);
+if (!headAfter.meta || headAfter.meta.hash !== prep.batchHash) {
+	throw new Error("remote metadata does not match the uploaded batch");
+}
 const get = await getObject(s);
 if (!get.body) throw new Error("GET returned no body");
 const payloadJson = await decryptBlob(get.body, password);
 const payload = parsePayload(payloadJson);
+const verified = verifyPayload(payload, headAfter.meta.hash);
+console.log(`decrypt   : ok (${verified.files.length} files), authenticated hash verified`);
 
-const files: BatchFile[] = Object.entries(payload.files).map(([path, content]) => {
-	const normalized = normalizeText(content);
-	return {
-		path,
-		content: normalized,
-		sha256: sha256Hex(normalized),
-		size: Buffer.byteLength(normalized, "utf8"),
-	};
-});
-const recomputed = batchHash(files);
-console.log(`decrypt   : ok (${Object.keys(payload.files).length} files), hash match: ${recomputed === head.meta.hash}`);
-if (recomputed !== head.meta.hash) throw new Error("recomputed hash ≠ remote metadata hash");
-
-// 5. Apply to a TEMP dir (never the live agent dir) and compare views.
-//    The temp dir starts empty → merge writes the views verbatim, so each
-//    written file must equal the source agent dir's sync view byte-for-byte.
 const tmp = await mkdtemp(join(tmpdir(), "pisync-probe-"));
-const res = await applyPayload({ agentDir: tmp, payloadJson, expectedHash: head.meta.hash });
-console.log(`apply     : ${res.written.length} files → temp dir`);
-const origFiles = await collectBatch(agentDir);
-let diffs = 0;
-for (const f of origFiles) {
-	const written = await readFile(join(tmp, f.path), "utf8");
-	const ok = written === f.content; // view comparison (0.3.0)
-	if (!ok) diffs++;
-	console.log(`  ${ok ? "OK  " : "DIFF"} ${f.path}`);
+try {
+	const res = await applyPayload({ agentDir: tmp, payloadJson, expectedHash: headAfter.meta.hash });
+	console.log(`apply     : ${res.written.length} files → temp dir`);
+	let diffs = 0;
+	for (const f of files) {
+		const written = await readFile(join(tmp, f.path), "utf8");
+		const ok = written === f.content;
+		if (!ok) diffs++;
+		console.log(`  ${ok ? "OK  " : "DIFF"} ${f.path}`);
+	}
+	if (diffs !== 0) throw new Error(`ROUNDTRIP FAILED: ${diffs} file(s) differ`);
+} finally {
+	await rm(tmp, { recursive: true, force: true });
 }
-await rm(tmp, { recursive: true, force: true });
-
-console.log(diffs === 0 ? "ROUNDTRIP OK" : `ROUNDTRIP FAILED: ${diffs} file(s) differ`);
-process.exit(diffs === 0 ? 0 : 1);
+console.log("ROUNDTRIP OK");

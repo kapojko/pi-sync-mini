@@ -8,9 +8,10 @@
  * against casual peeking only; the real protection is the file living in the
  * user's home dir with mode 0600.
  */
-import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { readFile, mkdir, rm, open, rename, chmod } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { hostname } from "node:os";
+import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { normalizeEndpoint, type S3Settings } from "./s3.ts";
 
@@ -26,7 +27,8 @@ export interface SyncConfig {
 	endpoint: string;
 	region: string;
 	bucket: string;
-	prefix: string;
+	/** Random UUID namespace shared by machines belonging to one config. */
+	configId: string;
 	accessKeyId: string;
 	secretAccessKey: string;
 	/** base64(XOR(pw, key)); undefined = prompt on every /sync in|out. */
@@ -37,6 +39,27 @@ export interface SyncConfig {
 
 export function defaultConfigPath(): string {
 	return join(getAgentDir(), "pi-sync-mini.json");
+}
+
+const CONFIG_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Generate an unguessable, URL-safe namespace identifier. */
+export function generateConfigId(): string {
+	return randomUUID();
+}
+
+/** Accept a bare UUID, normalize its case, and reject legacy free-form names. */
+export function normalizeConfigId(raw: string): string {
+	const id = raw.trim().toLowerCase();
+	if (!CONFIG_ID_RE.test(id)) {
+		throw new Error("Config ID must be a UUID (for example, 123e4567-e89b-42d3-a456-426614174000)");
+	}
+	return id;
+}
+
+/** Object prefix for a Config ID. The users/ component reserves the namespace. */
+export function configPrefix(configId: string): string {
+	return `users/${normalizeConfigId(configId)}`;
 }
 
 // ── Password obfuscation (PLAN §5 — honest limitation documented) ────────
@@ -60,21 +83,6 @@ export function deobfuscatePassword(obf: string): string {
 }
 
 // ── Validation ───────────────────────────────────────────────────────────
-
-/**
- * Trim leading/trailing slashes; reject "." / ".." segments. Lenient on
- * character set (providers vary); SigV4 encoding handles the rest.
- */
-export function normalizePrefix(raw: string): string {
-	const segs = raw
-		.split("/")
-		.map((s) => s.trim())
-		.filter((s) => s.length > 0);
-	for (const s of segs) {
-		if (s === "." || s === "..") throw new Error(`invalid prefix segment: ${raw}`);
-	}
-	return segs.join("/");
-}
 
 /** OS family for machine aliases: win32→windows, darwin→macos, else linux. */
 export function osName(platform: string): string {
@@ -116,7 +124,8 @@ export function validateSyncConfig(raw: unknown): SyncConfig {
 	if (bucket && !/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(bucket)) {
 		throw new Error(`invalid bucket name: ${bucket}`);
 	}
-	const prefix = normalizePrefix(str("prefix"));
+	const configIdRaw = str("configId");
+	const configId = configIdRaw ? normalizeConfigId(configIdRaw) : "";
 	const accessKeyId = str("accessKeyId");
 	const secretAccessKey = str("secretAccessKey");
 	const region = str("region") || "us-east-1";
@@ -126,7 +135,7 @@ export function validateSyncConfig(raw: unknown): SyncConfig {
 		endpoint,
 		region,
 		bucket,
-		prefix,
+		configId,
 		accessKeyId,
 		secretAccessKey,
 		machine,
@@ -161,7 +170,7 @@ export function validateSyncConfig(raw: unknown): SyncConfig {
 /** True when all five connection fields are present (cleared config → false). */
 export function isConfigured(c: SyncConfig | null): c is SyncConfig {
 	return (
-		!!c && !!c.endpoint && !!c.bucket && !!c.prefix && !!c.accessKeyId && !!c.secretAccessKey
+		!!c && !!c.endpoint && !!c.bucket && !!c.configId && !!c.accessKeyId && !!c.secretAccessKey
 	);
 }
 
@@ -170,7 +179,7 @@ export function s3Settings(c: SyncConfig): S3Settings {
 		endpoint: c.endpoint,
 		region: c.region,
 		bucket: c.bucket,
-		prefix: c.prefix,
+		prefix: configPrefix(c.configId),
 		accessKeyId: c.accessKeyId,
 		secretAccessKey: c.secretAccessKey,
 	};
@@ -197,15 +206,27 @@ export async function loadSyncConfig(path: string): Promise<SyncConfig | null> {
 }
 
 /**
- * Write the config. mode 0600 applies AT CREATION on POSIX (review #6 — not
- * write-then-chmod); ignored on Windows (ACLs govern there).
+ * Atomically replace the config. The temporary file is created exclusively
+ * with mode 0600 and is also chmod'ed on POSIX, so pre-existing broad modes
+ * cannot survive a rewrite. Windows relies on its ACLs.
  */
 export async function saveSyncConfig(path: string, cfg: SyncConfig): Promise<void> {
 	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, JSON.stringify(cfg, null, "\t") + "\n", {
-		encoding: "utf8",
-		mode: 0o600,
-	});
+	const tmp = `${path}.${randomUUID()}.pisync-tmp`;
+	try {
+		const handle = await open(tmp, "wx", 0o600);
+		try {
+			await handle.writeFile(JSON.stringify(cfg, null, "\t") + "\n", "utf8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		if (process.platform !== "win32") await chmod(tmp, 0o600);
+		await rename(tmp, path);
+	} catch (err) {
+		await rm(tmp, { force: true }).catch(() => {});
+		throw err;
+	}
 }
 
 export async function deleteSyncConfig(path: string): Promise<void> {
