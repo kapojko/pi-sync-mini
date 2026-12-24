@@ -8,6 +8,7 @@
  */
 import {
 	VERSION,
+	copyToClipboard,
 	getAgentDir,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -22,6 +23,7 @@ import {
 	type SyncPayload,
 } from "./batch.ts";
 import { DecryptError, decryptBlob, weakPasswordWarning } from "./crypto.ts";
+import { decodeConnectionString, encodeConnectionString } from "./connection.ts";
 import { applyPayload, preparePush } from "./sync.ts";
 import { diffBatches, renderDiff } from "./diff.ts";
 import {
@@ -50,7 +52,7 @@ import {
 	putObject,
 } from "./s3.ts";
 
-const EXT_VERSION = "0.4.0";
+const EXT_VERSION = "0.5.0";
 
 /** Remote metadata hashes already notified this process. */
 const notifiedRemoteHashes = new Set<string>();
@@ -178,44 +180,57 @@ async function cmdStatus(ctx: ExtensionCommandContext): Promise<void> {
 async function cmdAuth(ctx: ExtensionCommandContext): Promise<void> {
 	const path = defaultConfigPath();
 	const existing = await loadSyncConfig(path);
-	if (isConfigured(existing)) {
-		const choice = await ctx.ui.select("pi-sync-mini is configured", [
-			"Reconfigure",
-			"Change password",
-			"Clear credentials",
-			"Forget (delete config file)",
-			"Cancel",
-		]);
-		if (choice === undefined || choice === "Cancel") {
-			ctx.ui.notify("pi-sync-mini: cancelled", "info");
-			return;
-		}
-		if (choice === "Change password") {
-			await changePassword(ctx, existing, path);
-			return;
-		}
-		if (choice === "Forget (delete config file)") {
-			await cmdForget(ctx);
-			return;
-		}
-		if (choice === "Clear credentials") {
-			const cleared: SyncConfig = {
-				endpoint: "",
-				region: existing.region,
-				bucket: "",
-				configId: "",
-				accessKeyId: "",
-				secretAccessKey: "",
-				machine: existing.machine,
-			};
-			if (existing.lastSync) cleared.lastSync = existing.lastSync;
-			await saveSyncConfig(path, cleared);
-			ctx.ui.notify(
-				"pi-sync-mini: credentials cleared (machine + sync history kept; 'Forget' removes the file)",
-				"info",
-			);
-			return;
-		}
+	const configuredExisting = isConfigured(existing) ? existing : null;
+	const choice = await ctx.ui.select(
+		configuredExisting ? "pi-sync-mini is configured" : "pi-sync-mini is not configured",
+		configuredExisting
+			? [
+					"Reconfigure",
+					"Change password",
+					"Connection string",
+					"Clear credentials",
+					"Forget (delete config file)",
+					"Cancel",
+				]
+			: ["Configure", "Connection string", "Cancel"],
+	);
+	if (choice === undefined || choice === "Cancel") {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+	if (choice === "Connection string") {
+		await cmdConnectionString(ctx, existing, path);
+		return;
+	}
+	if (!configuredExisting) {
+		await authWizard(ctx, existing, path);
+		return;
+	}
+	if (choice === "Change password") {
+		await changePassword(ctx, configuredExisting, path);
+		return;
+	}
+	if (choice === "Forget (delete config file)") {
+		await cmdForget(ctx);
+		return;
+	}
+	if (choice === "Clear credentials") {
+		const cleared: SyncConfig = {
+			endpoint: "",
+			region: configuredExisting.region,
+			bucket: "",
+			configId: "",
+			accessKeyId: "",
+			secretAccessKey: "",
+			machine: configuredExisting.machine,
+		};
+		if (configuredExisting.lastSync) cleared.lastSync = configuredExisting.lastSync;
+		await saveSyncConfig(path, cleared);
+		ctx.ui.notify(
+			"pi-sync-mini: credentials cleared (machine + sync history kept; 'Forget' removes the file)",
+			"info",
+		);
+		return;
 	}
 	await authWizard(ctx, existing, path);
 }
@@ -226,24 +241,58 @@ async function authWizard(
 	path: string,
 ): Promise<void> {
 	ctx.ui.notify("pi-sync-mini: setup wizard (Escape cancels at any step)", "info");
-	const ask = async (title: string, placeholder: string): Promise<string | undefined> => {
+	const ask = async (
+		title: string,
+		placeholder: string,
+		previous?: string,
+	): Promise<string | undefined> => {
 		const v = await ctx.ui.input(title, placeholder);
-		if (v === undefined) ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		if (v === undefined) {
+			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return undefined;
+		}
+		// During reconfiguration, blank text means keep the previous value.
+		// Initial setup retains its original defaults/required-field behavior.
+		if (existing && v.trim() === "") return previous ?? "";
 		return v;
 	};
 
-	const endpoint = await ask("S3 endpoint URL", existing?.endpoint || "https://s3.example.com");
+	const endpoint = await ask(
+		"S3 endpoint URL",
+		existing ? "(empty = keep current)" : "https://s3.example.com",
+		existing?.endpoint,
+	);
 	if (endpoint === undefined) return;
-	const region = await ask("Region", existing?.region || "us-east-1");
+	const region = await ask(
+		"Region",
+		existing ? "(empty = keep current)" : "us-east-1",
+		existing?.region,
+	);
 	if (region === undefined) return;
-	const bucket = await ask("Bucket", existing?.bucket || "");
+	const bucket = await ask(
+		"Bucket",
+		existing ? "(empty = keep current)" : "",
+		existing?.bucket,
+	);
 	if (bucket === undefined) return;
-	const accessKeyId = await ask("Access key ID", existing?.accessKeyId || "");
+	const accessKeyId = await ask(
+		"Access key ID",
+		existing ? "(empty = keep current)" : "",
+		existing?.accessKeyId,
+	);
 	if (accessKeyId === undefined) return;
-	const secretAccessKey = await ask("Secret access key", existing?.secretAccessKey || "");
+	const secretAccessKey = await ask(
+		"Secret access key",
+		existing ? "(empty = keep current)" : "",
+		existing?.secretAccessKey,
+	);
 	if (secretAccessKey === undefined) return;
 	const machineDefault = existing?.machine || defaultMachineAlias();
-	const machineInput = await ask("Machine alias (empty = default)", machineDefault);
+	const machineInput = await ask(
+		"Machine alias (empty = keep current/default)",
+		existing ? "(empty = keep current)" : machineDefault,
+		existing?.machine,
+	);
 	if (machineInput === undefined) return;
 	const machine = machineInput.trim() === "" ? machineDefault : machineInput.trim();
 
@@ -284,39 +333,10 @@ async function authWizard(
 
 	// Changing namespaces requires an explicit password choice; keeping the
 	// current password is offered only when the Config ID is unchanged.
-	let passwordObf = existing?.passwordObf;
-	const pwOptions: string[] = [];
-	if (!idChanged && existing?.passwordObf) pwOptions.push("Keep current");
-	pwOptions.push(idChanged ? "Enter password for this Config ID" : "Enter new password");
-	pwOptions.push("Skip — prompt on every sync");
-	const pwChoice = await ctx.ui.select("Sync password", pwOptions);
-	if (pwChoice === undefined) {
-		ctx.ui.notify("pi-sync-mini: cancelled", "info");
-		return;
-	}
-	if (pwChoice === "Skip — prompt on every sync") {
-		passwordObf = undefined;
-	} else if (pwChoice !== "Keep current") {
-		const pw = await ctx.ui.input(
-			pwChoice === "Enter password for this Config ID" ? "Password for Config ID" : "New password",
-			"(typed visibly — no masking in pi v1)",
-		);
-		if (pw === undefined) {
-			ctx.ui.notify("pi-sync-mini: cancelled", "info");
-			return;
-		}
-		if (pw.length === 0) throw new Error("password must not be empty");
-		const weak = weakPasswordWarning(pw);
-		if (weak) ctx.ui.notify(`pi-sync-mini: warning — ${weak}`, "warning");
-		passwordObf = obfuscatePassword(pw);
-	}
+	const passwordSelection = await choosePassword(ctx, existing, idChanged);
+	if (passwordSelection.cancelled) return;
+	const passwordObf = passwordSelection.passwordObf;
 
-	if (idChanged && existing?.configId) {
-		ctx.ui.notify(
-			`pi-sync-mini: Config ID changed; old remote object ${configPrefix(existing.configId)}/snapshot.enc will be left untouched`,
-			"warning",
-		);
-	}
 	const cfg = validateSyncConfig({
 		endpoint,
 		region,
@@ -328,41 +348,175 @@ async function authWizard(
 		...(passwordObf ? { passwordObf } : {}),
 		...(existing?.lastSync ? { lastSync: existing.lastSync } : {}),
 	});
+	await finalizeAuthConfig(ctx, existing, path, cfg, idChanged, true);
+}
+
+interface PasswordSelection {
+	passwordObf?: string;
+	cancelled: boolean;
+}
+
+/** Shared password menu for the normal wizard and password-less imports. */
+async function choosePassword(
+	ctx: ExtensionCommandContext,
+	existing: SyncConfig | null,
+	idChanged: boolean,
+): Promise<PasswordSelection> {
+	let passwordObf = existing?.passwordObf;
+	const pwOptions: string[] = [];
+	if (!idChanged && existing?.passwordObf) pwOptions.push("Keep current");
+	pwOptions.push(idChanged ? "Enter password for this Config ID" : "Enter new password");
+	pwOptions.push("Skip — prompt on every sync");
+	const pwChoice = await ctx.ui.select("Sync password", pwOptions);
+	if (pwChoice === undefined) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return { cancelled: true };
+	}
+	if (pwChoice === "Skip — prompt on every sync") {
+		passwordObf = undefined;
+	} else if (pwChoice !== "Keep current") {
+		const pw = await ctx.ui.input(
+			pwChoice === "Enter password for this Config ID" ? "Password for Config ID" : "New password",
+			"(typed visibly — no masking in pi v1)",
+		);
+		if (pw === undefined) {
+			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return { cancelled: true };
+		}
+		if (pw.length === 0) throw new Error("password must not be empty");
+		const weak = weakPasswordWarning(pw);
+		if (weak) ctx.ui.notify(`pi-sync-mini: warning — ${weak}`, "warning");
+		passwordObf = obfuscatePassword(pw);
+	}
+	return { passwordObf, cancelled: false };
+}
+
+/** Test (when requested), save, and report an auth result without exposing secrets. */
+async function finalizeAuthConfig(
+	ctx: ExtensionCommandContext,
+	existing: SyncConfig | null,
+	path: string,
+	cfg: SyncConfig,
+	idChanged: boolean,
+	testRemote: boolean,
+): Promise<void> {
+	if (idChanged && existing?.configId) {
+		ctx.ui.notify(
+			`pi-sync-mini: Config ID changed; old remote object ${configPrefix(existing.configId)}/snapshot.enc will be left untouched`,
+			"warning",
+		);
+	}
 
 	let remoteExists: boolean | null = null;
-	try {
-		const test = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
-		remoteExists = test.status === 200;
-		if (remoteExists && !test.meta) {
+	if (testRemote) {
+		try {
+			const test = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
+			remoteExists = test.status === 200;
+			if (remoteExists && !test.meta) {
+				ctx.ui.notify(
+					"pi-sync-mini: warning — remote snapshot exists but its metadata is missing or invalid",
+					"warning",
+				);
+			}
+		} catch (err) {
+			if (!(err instanceof S3Error) || err.status !== 403) throw err;
+			// Without ListBucket, S3 can use 403 for a missing object. Save with an
+			// explicit unverified-remote warning; signature/key errors still abort.
+			const ambiguous = /accessdenied|nosuchkey|notfound|object may also be missing/i.test(
+				`${err.detail ?? ""} ${err.message}`,
+			);
+			if (!ambiguous) throw err;
 			ctx.ui.notify(
-				"pi-sync-mini: warning — remote snapshot exists but its metadata is missing or invalid",
+				"pi-sync-mini: warning — remote state is unverified (HTTP 403); check ListBucket/GetObject permissions",
 				"warning",
 			);
 		}
-	} catch (err) {
-		if (!(err instanceof S3Error) || err.status !== 403) throw err;
-		// Without ListBucket, S3 can use 403 for a missing object. Save with an
-		// explicit unverified-remote warning; signature/key errors still abort.
-		const ambiguous = /accessdenied|nosuchkey|notfound|object may also be missing/i.test(
-			`${err.detail ?? ""} ${err.message}`,
-		);
-		if (!ambiguous) throw err;
-		ctx.ui.notify(
-			"pi-sync-mini: warning — remote state is unverified (HTTP 403); check ListBucket/GetObject permissions",
-			"warning",
-		);
+		if (
+			!idChanged &&
+			remoteExists &&
+			existing?.passwordObf &&
+			cfg.passwordObf &&
+			cfg.passwordObf !== existing.passwordObf
+		) {
+			ctx.ui.notify(
+				"pi-sync-mini: WARNING — password changed while a remote snapshot exists; the remote stays undecryptable until the next /sync out",
+				"warning",
+			);
+		}
+	} else {
+		ctx.ui.notify("pi-sync-mini: remote state unverified — connection test skipped", "warning");
 	}
-	if (!idChanged && remoteExists && existing?.passwordObf && passwordObf && passwordObf !== existing.passwordObf) {
-		ctx.ui.notify(
-			"pi-sync-mini: WARNING — password changed while a remote snapshot exists; the remote stays undecryptable until the next /sync out",
-			"warning",
-		);
-	}
+
 	await saveSyncConfig(path, cfg);
 	ctx.ui.notify(
 		`pi-sync-mini: configured — Config ID ${cfg.configId} · ${cfg.endpoint} / ${cfg.bucket} / ${configPrefix(cfg.configId)} (${remoteExists === null ? "remote state unverified" : `connection OK; ${remoteExists ? "remote snapshot exists" : "no remote snapshot yet"}`})`,
 		"info",
 	);
+}
+
+/** Copy the current portable string, then optionally import a replacement. */
+async function cmdConnectionString(
+	ctx: ExtensionCommandContext,
+	existing: SyncConfig | null,
+	path: string,
+): Promise<void> {
+	if (isConfigured(existing)) {
+		const copy = await ctx.ui.confirm(
+			"Copy connection string to clipboard?",
+			"WARNING: the connection string contains S3 credentials and the saved sync password. Base64url obfuscation is not encryption; clipboard/terminal contents may be exposed. Copy it?",
+		);
+		if (!copy) {
+			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return;
+		}
+		try {
+			await copyToClipboard(encodeConnectionString(existing));
+			ctx.ui.notify("pi-sync-mini: connection string copied to clipboard", "info");
+		} catch {
+			// Clipboard failure must not prevent manual import/paste.
+			ctx.ui.notify(
+				"pi-sync-mini: could not copy to clipboard; you can paste a connection string manually",
+				"warning",
+			);
+		}
+	}
+
+	const entered = await ctx.ui.input(
+		"Connection string (empty = no change)",
+		"(paste a pisync1: string; empty = keep current)",
+	);
+	if (entered === undefined) {
+		ctx.ui.notify("pi-sync-mini: cancelled", "info");
+		return;
+	}
+	if (entered.trim() === "") {
+		ctx.ui.notify("pi-sync-mini: connection string unchanged", "info");
+		return;
+	}
+
+	const imported = decodeConnectionString(entered);
+	const idChanged = imported.configId !== existing?.configId;
+	let passwordObf = imported.passwordObf;
+	if (!passwordObf && !idChanged && existing?.passwordObf) {
+		// A password-less string keeps the current password only for the same
+		// namespace. A changed namespace requires an explicit password choice.
+		passwordObf = existing.passwordObf;
+	} else if (!passwordObf && idChanged) {
+		const selection = await choosePassword(ctx, existing, true);
+		if (selection.cancelled) return;
+		passwordObf = selection.passwordObf;
+	}
+
+	const cfg = validateSyncConfig({
+		...imported,
+		...(passwordObf ? { passwordObf } : {}),
+		...(existing?.lastSync ? { lastSync: existing.lastSync } : {}),
+	});
+	const testRemote = await ctx.ui.confirm(
+		"Test imported S3 connection?",
+		`Endpoint: ${cfg.endpoint}\nBucket: ${cfg.bucket}\nConfig ID: ${cfg.configId}\nThis will contact the endpoint using the imported credentials. Test now? If you decline, the config will be saved without a connection test.`,
+	);
+	await finalizeAuthConfig(ctx, existing, path, cfg, idChanged, testRemote);
 }
 
 async function changePassword(

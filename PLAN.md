@@ -4,7 +4,7 @@ Sync pi user configuration across machines through an S3-compatible provider.
 The implementation is pure Node/TypeScript with built-in `crypto` and `fetch`;
 there are no runtime dependencies.
 
-Status: **0.4.0** — UUID Config IDs, authenticated v3 payloads, verified
+Status: **0.5.0** — UUID Config IDs, authenticated v3 payloads, verified
 pull/diff flows, conditional pushes, transactional local writes, and the
 review fixes below. Package synchronization remains intentionally enabled;
 finding 5 from the original review is excluded by the user’s decision.
@@ -41,7 +41,19 @@ S3 settings never accept a user-supplied free-form prefix.
 The auth wizard’s Config ID step is tri-state during reconfiguration:
 keep current, enter an existing UUID, or generate a new UUID. Empty input is
 an error for “enter,” not an implicit keep. Changing the ID requires an
-explicit password choice and leaves the old remote object untouched.
+explicit password choice and leaves the old remote object untouched. Blank
+text in the other reconfiguration fields keeps their previous values; the
+Config ID and password menus remain explicit.
+
+`/sync auth` also offers a versioned `pisync1:` connection string containing
+UTF-8 JSON in unpadded base64url. It includes all connection fields, machine
+alias, and optional `passwordObf`, but not `lastSync`. Copying requires a
+security confirmation. Import is a strict full replacement; empty input is no
+change. A missing password keeps the current one only for the same Config ID,
+otherwise the user chooses a password or prompt-on-every-sync. Imported
+endpoints require confirmation before the remote test; declining saves with an
+unverified warning. The encoding is obfuscation, not encryption, and the
+extension never prints the string in notifications or errors.
 
 The local config is replaced through a unique exclusive temp file, `fsync`,
 and rename. POSIX temp/config modes are `0600`; Windows uses ACLs.
@@ -197,6 +209,9 @@ point; the implementation does not claim crash-atomic multi-file transactions.
   `users/<config-id>/*` or an authenticated backend for strong isolation.
 - S3 keys are stored in plaintext; the password is obfuscated; backups contain
   plaintext secrets; password input is visible in the current pi UI.
+- Connection strings contain S3 keys and `passwordObf`; base64url is reversible.
+  Clipboard/terminal contents and visible input can expose them despite the
+  copy confirmation and no-print rule.
 - Plaintext metadata exposes hashes, machine aliases, timestamps, and versions.
 - Diff masking is heuristic and should not be treated as a complete secret
   detector. Review provider URLs and credential-bearing fields before pull.

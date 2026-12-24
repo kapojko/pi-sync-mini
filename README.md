@@ -12,7 +12,7 @@ Full design notes: [PLAN.md](PLAN.md).
 | Command | Behavior |
 |---------|----------|
 | `/sync` | Status: local batch plus remote metadata hint. A matching metadata hash is **not** proof that the blob is equal. |
-| `/sync auth` | Configure or reconfigure endpoint, region, bucket, keys, machine alias, Config ID, and password. The menu also supports changing/clearing credentials and forgetting the local config. |
+| `/sync auth` | Configure or reconfigure endpoint, region, bucket, keys, machine alias, Config ID, and password. The menu also supports connection strings, changing/clearing credentials, and forgetting the local config. |
 | `/sync out` | Collect one batch, preflight the existing remote, confirm, encrypt, and PUT the exact confirmed snapshot. Uses ETag conditions when available. |
 | `/sync in` | HEAD → GET → decrypt → verify authenticated payload → confirm → merge views into local files → backup → staged/rollback writes. Prints `run /reload to apply`; it does not auto-reload. |
 | `/sync diff` | Always GET, decrypt, and verify the remote payload before comparing. Shows masked per-file diffs; metadata equality never skips verification. |
@@ -38,8 +38,37 @@ prompts for a password instead of silently reusing the old one. The old remote
 object is left untouched and the UI warns about it. The local friendly machine
 alias is independent of the Config ID.
 
+During reconfiguration, blank input in the endpoint, region, bucket, access key
+ID, secret access key, and machine alias fields keeps the previous value.
+Initial setup keeps its original defaults and required-field behavior. The
+Config ID and password stages retain their explicit menus.
+
 The password is still needed to decrypt a snapshot. A Config ID is a namespace,
 not a substitute for S3 authorization; see the security limitations below.
+
+## Connection strings
+
+`/sync auth` always offers **Connection string**, including when no connection
+is configured. For a configured connection, the extension first asks for
+confirmation because the string contains credentials. It then copies a
+versioned string of the form `pisync1:<unpadded-base64url-json>` to the
+clipboard. The payload contains endpoint, region, bucket, Config ID, access key
+ID, secret access key, machine alias, and `passwordObf` when one is saved. It
+does not contain `lastSync` history. Base64url is only obfuscation, not
+encryption; the string must be treated like a password and never shared.
+
+After copying (or immediately when unconfigured), the extension asks for an
+optional replacement string. Empty input leaves the config unchanged; Escape
+cancels. A nonempty string is strictly decoded and validated as a complete
+replacement, not a partial patch. If it has no `passwordObf`, the current
+password is kept only when the Config ID is unchanged; a changed Config ID
+requires an explicit password choice. Local sync history is preserved.
+
+Before contacting an imported endpoint, the extension shows only the endpoint,
+bucket, and Config ID and asks for confirmation. Declining the test saves the
+config with an explicit unverified-remote warning. Clipboard failure produces a
+warning but still allows manual paste. The extension never prints the string
+in notifications or errors; the existing visible-input limitation still applies.
 
 ## What gets synced
 
@@ -137,6 +166,9 @@ ambiguous `AccessDenied`/missing-object 403; signature/key errors still abort.
 - The saved password is obfuscated (base64 + XOR), **not encrypted**. It protects
   against casual peeking only. The config file’s POSIX mode is `0600`; use a
   strong password.
+- Connection strings contain the S3 keys and `passwordObf`; base64url is not
+  encryption. Clipboard/terminal contents and visible input can expose them,
+  even though copying requires confirmation and the string is not printed.
 - S3 access keys and the obfuscated password are stored in
   `pi-sync-mini.json` in plaintext/obfuscated form respectively.
 - Backups contain plaintext secrets, including `auth.json`.

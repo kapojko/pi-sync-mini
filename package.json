@@ -1,6 +1,6 @@
 {
 	"name": "pi-sync-mini",
-	"version": "0.4.0",
+	"version": "0.5.0",
 	"description": "Pi extension: sync pi user configuration across machines via S3-compatible storage (encrypted snapshot, hash-based divergence detection)",
 	"keywords": [
 		"pi-package"
