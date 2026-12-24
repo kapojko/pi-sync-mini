@@ -5,8 +5,8 @@ bucket. Encrypted snapshot with slim plaintext S3 metadata, hash-based divergenc
 slash-command driven. Pure Node, zero runtime dependencies — same philosophy as the
 other `pi-*-mini` extensions.
 
-Status: **M0–M5 implemented** (43 tests green); M6 release (real bucket +
-second machine) pending. Decisions locked 2026-12-23.
+Status: **M0–M5 implemented**; `/sync diff` shipped in 0.2.0 (72 tests green);
+M6 release (real bucket + second machine) pending. Decisions locked 2026-12-23.
 
 ---
 
@@ -200,6 +200,7 @@ SigV4 implementation (`s3.ts`):
 | `/sync status` | Local: file count + batch hash. Remote (if configured): HEAD metadata — `hash`, `created`, `machine`, `piver`, `filecount`. Verdict: **in sync** / **diverged** (local≠remote) / **no remote** / **error**. Shows `lastSync` info. Diverged → hints `/sync in` or `/sync out` |
 | `/sync out` | Collect batch → confirm (shows file count + combined hash, to catch unintended pushes, review #15) → encrypt (stored obf password or prompt) → PUT `snapshot.enc` with `x-amz-meta-*` metadata (single atomic object) → update `lastSync`. Overwrites remote |
 | `/sync in` | HEAD metadata → compare `hash` with local → if differ: **warning** (remote date, machine, file count) → confirm → GET + decrypt + verify + backup + write (details in "Write safety" below) → `ctx.reload()` → update `lastSync`. Overwrites local only — **no deletions** |
+| `/sync diff` | (0.2.0) HEAD → hash equal: "identical" (**no password, no GET**). Else GET + decrypt (≤3 attempts, shared `decryptWithRetry` with `/sync in`) + payload-hash verify (abort on mismatch) → per-file diff: identical / modified (masked line-level unified diff, 60-line cap per file) / local-only / remote-only. Secret-word key values → `[redacted len=N sha=…]` fingerprints (structure visible, values hidden); unparseable files hidden; formatting-only differences flagged |
 | `/sync forget` | Delete local sync config (remote untouched) |
 
 Password prompts use `ctx.ui.input()` (no native masking in pi UI — visible text;
@@ -333,8 +334,8 @@ release: git repo → `github.com/kapojko/pi-sync-mini` → add
 
 ## 13. Future versions (explicitly NOT in v1)
 
-- **v1.1**: `/sync diff` (per-file local↔remote comparison, needs password);
-  snapshot history (bucket versioning on the single object, or `snapshots/<ts>.enc`, keep last N) + `/sync rollback`;
+- **v1.1**: (the planned `/sync diff` shipped early in **0.2.0**, with secret
+  fingerprinting — see §8); snapshot history (bucket versioning on the single object, or `snapshots/<ts>.enc`, keep last N) + `/sync rollback`;
   subfolder extension configs (`*/​*-config.json`); per-file selection UI;
   masked password input component; optional mirror mode (deletion sync — the
   inverse of the v1 overwrite-only decision).

@@ -16,12 +16,16 @@
 		"extensions/sync-mini/s3.ts",
 		"extensions/sync-mini/config.ts",
 		"extensions/sync-mini/sync.ts",
+		"extensions/sync-mini/diff.ts",
 		"tests/batch.test.ts",
 		"tests/crypto.test.ts",
 		"tests/sigv4.test.ts",
 		"tests/config.test.ts",
 		"tests/sync.test.ts",
+		"tests/diff.test.ts",
 		"tests/s3-integration.test.ts",
-		"probe-roundtrip.ts"
+		"tests/diff-e2e.test.ts",
+		"probe-roundtrip.ts",
+		"probe-diff.ts"
 	]
 }

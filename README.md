@@ -14,6 +14,7 @@ Full design and milestone history: [PLAN.md](PLAN.md).
 | `/sync auth` | wizard: endpoint, region, bucket, keys, machine alias, config name (prefix), password; connection test. Menu when already configured: reconfigure / change password / clear credentials / forget |
 | `/sync out` | push: encrypt local batch → single atomic PUT (last-write-wins) |
 | `/sync in` | pull: decrypt remote → verify hash → backup replaced files → atomic write → `ctx.reload()` |
+| `/sync diff` | per-file local↔remote comparison: identical / modified (line-level unified diff) / local-only / remote-only. Secret-looking values are fingerprinted (`[redacted len=N sha=…]`), never shown; password only needed when diverged (hash-equal short-circuits without decryption) |
 
 Config management — reconfigure, change password, clear credentials, forget
 (delete the local config file; remote untouched) — lives exclusively in the
@@ -48,6 +49,12 @@ code, `*.jsonl` logs. Not synced in v1: `mcp.json`, `themes/`, `prompts/`,
   replaced files backed up to `.sync-mini-backup/<timestamp>/` (keep last 5),
   temp-file+rename atomic writes, `auth.json` created with mode 0600 on POSIX.
 - **Overwrite-only**: `/sync in` never deletes local files absent from the remote.
+- **Diff masking** (`/sync diff`): string values under key names containing secret
+  words (`key`/`secret`/`token`/`password`/`credential`/`access`/`refresh`,
+  word-boundary matched — `exaApiKey` matches, `monkey` doesn't) are replaced with
+  one-way fingerprints. Structural changes stay visible (provider login added in
+  `auth.json`, key rotation via fingerprint change); values never reach the diff
+  output. Display-only — sync transfers raw content.
 - **Startup**: silent `HEAD` at session start (3 s timeout, offline-tolerant);
   one warning per divergence per process if local ≠ remote.
 
@@ -101,9 +108,10 @@ purpose. Redirects are never followed.
 ## Development
 
 - `npm run check` — typecheck (`tsc`, noEmit)
-- `npm test` — unit + integration tests (47 tests; Node native TS stripping)
+- `npm test` — unit + integration + e2e diff tests (72 tests; Node native TS stripping)
 - `pi -e ./extensions/sync-mini/index.ts` — run against a real pi instance
 
 Modules: `batch.ts` (collection/hashing/metadata), `crypto.ts` (envelope),
 `s3.ts` (SigV4 + client), `config.ts` (schema/IO/obfuscation), `sync.ts`
-(orchestration), `index.ts` (commands + startup hook).
+(orchestration), `diff.ts` (per-file diff + secret masking), `index.ts`
+(commands + startup hook).

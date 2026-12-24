@@ -7,6 +7,8 @@
  *   /sync auth     → configure endpoint / keys / bucket / prefix / password
  *   /sync in       → M4: pull + decrypt remote snapshot, overwrite local
  *   /sync out      → M4: push encrypted local batch (plain last-write-wins)
+ *   /sync diff     → per-file local↔remote comparison (line diffs, secrets
+ *                    fingerprinted; password only needed when diverged)
  *
  * Config management (reconfigure / change password / clear credentials /
  * forget) lives exclusively in the /sync auth menu.
@@ -17,9 +19,17 @@ import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import { batchHash, collectBatch } from "./batch.ts";
+import {
+	batchHash,
+	collectBatch,
+	normalizeText,
+	parsePayload,
+	sha256Hex,
+	type BatchFile,
+} from "./batch.ts";
 import { DecryptError, decryptBlob, weakPasswordWarning } from "./crypto.ts";
 import { applyPayload, preparePush } from "./sync.ts";
+import { diffBatches, renderDiff } from "./diff.ts";
 import {
 	deobfuscatePassword,
 	defaultConfigPath,
@@ -35,7 +45,7 @@ import {
 } from "./config.ts";
 import { SNAPSHOT_KEY, getObject, headObject, putObject } from "./s3.ts";
 
-const EXT_VERSION = "0.1.0";
+const EXT_VERSION = "0.2.0";
 
 /** Remote hashes already notified this process (review #11: one notice per
  *  divergence per process, even across reloads). */
@@ -68,13 +78,13 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("sync", {
 		description:
-			"Sync pi configuration via S3-compatible storage (status | auth | in | out)",
+			"Sync pi configuration via S3-compatible storage (status | auth | in | out | diff)",
 		getArgumentCompletions: (prefix: string) => {
 			// Complete the subcommand token only (sibling-extension pattern;
 			// pi-tui replaces the whole argument text with item.value).
 			const text = prefix.trimStart().toLowerCase();
 			if (text.includes(" ")) return null;
-			const subs = ["status", "auth", "in", "out"];
+			const subs = ["status", "auth", "in", "out", "diff"];
 			const matches = subs.filter((s) => s.startsWith(text));
 			return matches.length > 0
 				? matches.map((s) => ({ value: s, label: `/sync ${s}` }))
@@ -97,9 +107,12 @@ export default function (pi: ExtensionAPI) {
 					case "out":
 						await cmdSyncOut(ctx);
 						break;
+					case "diff":
+						await cmdDiff(ctx);
+						break;
 					default:
 						ctx.ui.notify(
-							`pi-sync-mini: unknown subcommand "${sub}" — use status | auth | in | out`,
+							`pi-sync-mini: unknown subcommand "${sub}" — use status | auth | in | out | diff`,
 							"warning",
 						);
 				}
@@ -451,38 +464,8 @@ async function cmdSyncIn(ctx: ExtensionCommandContext): Promise<void> {
 	const blobRes = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
 	if (!blobRes.body) throw new Error("remote snapshot body missing");
 
-	// Decrypt retries (review #8): stored password first, then prompts (≤3 total).
-	const attempts: Array<string | undefined> = [];
-	if (cfg.passwordObf) attempts.push(deobfuscatePassword(cfg.passwordObf));
-	while (attempts.length < 3) attempts.push(undefined);
-
-	let plaintext: string | null = null;
-	for (let i = 0; i < attempts.length; i++) {
-		const pw =
-			attempts[i] ??
-			(await ctx.ui.input(
-				`Sync password (pull, attempt ${i + 1}/3)`,
-				"(typed visibly — no masking in pi v1)",
-			));
-		if (pw === undefined) {
-			ctx.ui.notify("pi-sync-mini: cancelled", "info");
-			return;
-		}
-		try {
-			plaintext = await decryptBlob(blobRes.body, pw);
-			break;
-		} catch (err) {
-			if (!(err instanceof DecryptError)) throw err; // shape/S3 errors abort
-			ctx.ui.notify(
-				`pi-sync-mini: decrypt failed — wrong password or corrupted data (attempt ${i + 1}/3)`,
-				"warning",
-			);
-		}
-	}
-	if (plaintext === null) {
-		ctx.ui.notify("pi-sync-mini: could not decrypt after 3 attempts — nothing written", "error");
-		return;
-	}
+	const plaintext = await decryptWithRetry(ctx, cfg, blobRes.body, "pull");
+	if (plaintext === null) return;
 
 	const result = await applyPayload({
 		agentDir: getAgentDir(),
@@ -509,4 +492,122 @@ async function cmdSyncIn(ctx: ExtensionCommandContext): Promise<void> {
 	// keeps running in the old call frame; session_start re-fires with
 	// reason "reload", which the startup check skips (M5) — no loop.
 	await ctx.reload();
+}
+
+// ── /sync diff ─────────────────────────────────────────────────────────
+
+/**
+ * Decrypt retries (review #8): stored obfuscated password first, then prompts
+ * (≤3 total). Shared by /sync in (verb "pull") and /sync diff (verb "diff").
+ * Returns null when the user cancelled or all attempts failed — the
+ * notification is already shown in that case.
+ */
+async function decryptWithRetry(
+	ctx: ExtensionCommandContext,
+	cfg: SyncConfig,
+	body: Buffer,
+	verb: "pull" | "diff",
+): Promise<string | null> {
+	const attempts: Array<string | undefined> = [];
+	if (cfg.passwordObf) attempts.push(deobfuscatePassword(cfg.passwordObf));
+	while (attempts.length < 3) attempts.push(undefined);
+
+	for (let i = 0; i < attempts.length; i++) {
+		const pw =
+			attempts[i] ??
+			(await ctx.ui.input(
+				`Sync password (${verb}, attempt ${i + 1}/3)`,
+				"(typed visibly — no masking in pi v1)",
+			));
+		if (pw === undefined) {
+			ctx.ui.notify("pi-sync-mini: cancelled", "info");
+			return null;
+		}
+		try {
+			return await decryptBlob(body, pw);
+		} catch (err) {
+			if (!(err instanceof DecryptError)) throw err; // shape/S3 errors abort
+			ctx.ui.notify(
+				`pi-sync-mini: decrypt failed — wrong password or corrupted data (attempt ${i + 1}/3)`,
+				"warning",
+			);
+		}
+	}
+	ctx.ui.notify(
+		`pi-sync-mini: could not decrypt after 3 attempts — ${verb === "pull" ? "nothing written" : "no diff shown"}`,
+		"error",
+	);
+	return null;
+}
+
+async function cmdDiff(ctx: ExtensionCommandContext): Promise<void> {
+	const cfg = await loadSyncConfig(defaultConfigPath());
+	if (!isConfigured(cfg)) {
+		ctx.ui.notify("pi-sync-mini: not configured — run /sync auth first", "warning");
+		return;
+	}
+
+	let files;
+	try {
+		files = await collectBatch(getAgentDir());
+	} catch (err) {
+		ctx.ui.notify(`pi-sync-mini: batch error — ${(err as Error).message}`, "error");
+		return;
+	}
+	const localHash = batchHash(files);
+
+	const { meta } = await headObject(s3Settings(cfg), SNAPSHOT_KEY);
+	if (!meta) {
+		ctx.ui.notify(
+			"pi-sync-mini: no remote snapshot — nothing to diff (use /sync out to create one)",
+			"warning",
+		);
+		return;
+	}
+
+	const lines = [
+		`pi-sync-mini — diff (remote: pushed ${meta.created || "?"} from ${meta.machine || "?"})`,
+		`local: ${files.length} files · hash ${localHash.slice(0, 16)}…`,
+		`remote: ${meta.filecount} files · hash ${meta.hash.slice(0, 16)}…`,
+	];
+	if (meta.hash === localHash) {
+		// hash equality short-circuit: identical is proven, no GET/decrypt/password
+		lines.push("identical — hashes match, no differences (no password needed)");
+		ctx.ui.notify(lines.join("\n"), "info");
+		return;
+	}
+
+	const blobRes = await getObject(s3Settings(cfg), SNAPSHOT_KEY);
+	if (!blobRes.body) throw new Error("remote snapshot body missing");
+	const plaintext = await decryptWithRetry(ctx, cfg, blobRes.body, "diff");
+	if (plaintext === null) return;
+
+	const payload = parsePayload(plaintext);
+
+	// Normalize + verify against the metadata hash — same safety net as
+	// /sync in (a push landing mid-diff or a wrong blob aborts, nothing shown).
+	const remoteFiles: Record<string, string> = {};
+	const verify: BatchFile[] = [];
+	for (const [p, content] of Object.entries(payload.files)) {
+		const normalized = normalizeText(content);
+		remoteFiles[p] = normalized;
+		verify.push({
+			path: p,
+			content: normalized,
+			sha256: sha256Hex(normalized),
+			size: Buffer.byteLength(normalized, "utf8"),
+		});
+	}
+	const recomputed = batchHash(verify);
+	if (recomputed !== meta.hash.toLowerCase()) {
+		ctx.ui.notify(
+			"pi-sync-mini: payload hash mismatch — remote changed mid-diff or blob is wrong; no diff shown",
+			"error",
+		);
+		return;
+	}
+
+	const diff = diffBatches(files, remoteFiles);
+	lines.push(...renderDiff(diff));
+	ctx.ui.notify(lines.join("\n"), "info");
 }
