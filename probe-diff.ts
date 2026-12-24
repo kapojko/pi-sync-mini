@@ -94,8 +94,16 @@ try {
 	throw err;
 }
 
-// 5. Payload-hash verify (cmdDiff step 5 — same safety net as /sync in)
-const payload = parsePayload(plaintext);
+// 5. Payload-hash verify (cmdDiff step 5 — same safety net as /sync in).
+//    A pre-0.3.0 (v1) snapshot is rejected here with the scope message —
+//    report it gracefully instead of crashing the probe.
+let payload;
+try {
+	payload = parsePayload(plaintext);
+} catch (err) {
+	console.log(`INCOMPATIBLE SNAPSHOT — ${(err as Error).message}`);
+	process.exit(2);
+}
 const remoteFiles: Record<string, string> = {};
 const verify: BatchFile[] = [];
 for (const [p, content] of Object.entries(payload.files)) {
@@ -119,7 +127,7 @@ if (recomputed !== meta.hash.toLowerCase()) {
 console.log(`decrypt   : ok (${Object.keys(payload.files).length} files), payload hash verified`);
 
 // 6. Diff + render — the EXACT rendering /sync diff shows
-const diff = diffBatches(files, remoteFiles);
+const diff = diffBatches(files, remoteFiles, payload.filtered);
 console.log("");
 console.log(renderDiff(diff).join("\n"));
 console.log("");

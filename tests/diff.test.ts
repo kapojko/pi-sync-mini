@@ -118,34 +118,32 @@ test("maskSecrets: unparseable content → text null", () => {
 
 test("diffBatches: identical / modified / local-only / remote-only", () => {
 	const local = [
-		bf("settings.json", '{"a":1}\n'),
+		bf("settings.json", '{"a":1}\n'), // modified
 		bf("models.json", '{"m":1}\n'), // identical
-		bf("proxy-mini.json", '{"p":1}\n'), // modified
-		bf("local-only.json", '{"l":1}\n'),
+		bf("auth.json", '{"k":1}\n'), // local-only
 	];
 	const remote: Record<string, string> = {
-		"settings.json": '{"a":1}\n',
+		"settings.json": '{"a":2}\n',
 		"models.json": '{"m":1}\n',
-		"proxy-mini.json": '{"p":2}\n',
-		"remote-only.json": '{"r":1}\n',
+		"keybindings.json": '{"s":"ctrl+s"}\n', // remote-only
 	};
 	const diff = diffBatches(local, remote);
-	assert.deepEqual(diff.identical, ["models.json", "settings.json"]);
+	assert.deepEqual(diff.identical, ["models.json"]);
 	assert.deepEqual(
 		diff.modified.map((f) => f.path),
-		["proxy-mini.json"],
+		["settings.json"],
 	);
-	assert.deepEqual(diff.localOnly, ["local-only.json"]);
-	assert.deepEqual(diff.remoteOnly, ["remote-only.json"]);
+	assert.deepEqual(diff.localOnly, ["auth.json"]);
+	assert.deepEqual(diff.remoteOnly, ["keybindings.json"]);
 
 	const mod = diff.modified[0];
 	assert.ok(mod);
 	assert.equal(mod.status, "modified");
-	assert.equal(mod.localSha, sha256Hex('{"p":1}\n'));
-	assert.equal(mod.remoteSha, sha256Hex('{"p":2}\n'));
+	assert.equal(mod.localSha, sha256Hex('{"a":1}\n'));
+	assert.equal(mod.remoteSha, sha256Hex('{"a":2}\n'));
 	// masked text is canonicalized (2-space, space after colon)
-	assert.ok(mod.diffLines?.some((l) => l.includes('"p": 1')));
-	assert.ok(mod.diffLines?.some((l) => l.includes('"p": 2')));
+	assert.ok(mod.diffLines?.some((l) => l.includes('"a": 1')));
+	assert.ok(mod.diffLines?.some((l) => l.includes('"a": 2')));
 });
 
 test("diffBatches: all-identical batch → everything in identical, nothing else", () => {
@@ -263,19 +261,17 @@ test("renderDiff: counts line, per-file entries, one-sided lists", () => {
 	const diff = diffBatches(
 		[
 			bf("settings.json", '{\n  "a": 1\n}\n'),
-			bf("models.json", '{"m":1}\n'),
 			bf("auth.json", JSON.stringify({ p: { type: "api_key", key: "sk-local" } }, null, 2)),
-			bf("local-only.json", "{}\n"),
+			bf("keybindings.json", "{}\n"), // local-only
 		],
 		{
 			"settings.json": '{\n  "a": 2\n}\n',
-			"models.json": '{"m":1}\n',
 			"auth.json": JSON.stringify({ p: { type: "api_key", key: "sk-remote" }, q: { type: "api_key", key: "sk-other" } }, null, 2),
-			"remote-only.json": "{}\n",
+			"models.json": "{}\n", // remote-only
 		},
 	);
 	const lines = renderDiff(diff);
-	assert.ok(lines[0]?.includes("identical: 1 · modified: 2 · local-only: 1 · remote-only: 1"));
+	assert.ok(lines[0]?.includes("identical: 0 · modified: 2 · local-only: 1 · remote-only: 1"));
 	// modified entries carry path + size + sha transition
 	assert.ok(lines.some((l) => l.startsWith("~ settings.json (") && l.includes("sha ")));
 	// secret files announce fingerprinting; values never rendered
@@ -285,8 +281,25 @@ test("renderDiff: counts line, per-file entries, one-sided lists", () => {
 	assert.ok(!rendered.includes("sk-remote"));
 	assert.ok(!rendered.includes("sk-other"));
 	assert.ok(rendered.includes("q")); // structure of the added provider visible
-	assert.ok(lines.some((l) => l.startsWith("local-only (not on remote): local-only.json")));
-	assert.ok(lines.some((l) => l.startsWith("remote-only (not local): remote-only.json")));
+	assert.ok(lines.some((l) => l.startsWith("local-only (not on remote): keybindings.json")));
+	assert.ok(lines.some((l) => l.startsWith("remote-only (not local): models.json")));
+});
+
+test("renderDiff: filtered annotations from both sides", () => {
+	const localFiles = [bf("settings.json", '{\n  "packages": []\n}\n')];
+	localFiles[0].filtered = ["lastChangelogVersion", "defaultProvider"];
+	const diff = diffBatches(
+		localFiles,
+		{ "settings.json": '{\n  "packages": ["x"]\n}\n' },
+		{ "settings.json": ["radiusIntroShown"] },
+	);
+	const mod = diff.modified[0];
+	assert.ok(mod);
+	assert.deepEqual(mod.filteredLocal, ["lastChangelogVersion", "defaultProvider"]);
+	assert.deepEqual(mod.filteredRemote, ["radiusIntroShown"]);
+	const rendered = renderDiff(diff).join("\n");
+	assert.ok(rendered.includes("local hidden by sync rules: lastChangelogVersion, defaultProvider"));
+	assert.ok(rendered.includes("remote hidden by sync rules: radiusIntroShown"));
 });
 
 // ── lineDiff ─────────────────────────────────────────────────────────────

@@ -1,18 +1,31 @@
 /**
- * Config batch collection, normalization, hashing, payload (de)serialization,
- * and S3 metadata build/parse — PLAN.md §3–§6.
+ * Config batch collection, hashing, payload (de)serialization, and S3
+ * metadata build/parse — PLAN.md §3–§6 (0.3.0 curated scope).
  *
- * Pure module (fs + crypto only, no pi imports): the agent dir is a parameter,
- * never resolved here, so tests run against temporary directories. index.ts
- * passes getAgentDir().
+ * The batch is a FIXED set of pi-owned files (no wildcard scan): everything
+ * syncs through per-file sync views (views.ts) — volatile/machine-local
+ * parts stripped, keys canonically sorted. Hash, payload, and diff all
+ * operate on views, so filtered differences never cause divergence.
+ *
+ * Pure module (fs + crypto only, no pi imports): the agent dir is a
+ * parameter, never resolved here, so tests run against temporary dirs.
+ * index.ts passes getAgentDir().
  */
-import { readFile, readdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { computeView } from "./views.ts";
 
-// ── Batch definition (PLAN.md §3) ────────────────────────────────────────
+// ── Batch definition (PLAN.md §3, 0.3.0 curated scope) ───────────────────
 
-/** Fixed items; all but the first are optional (may not exist on a machine). */
+/**
+ * The complete sync batch — pi's own config files only. Extension root
+ * configs (trust.json, powershell-mini.json, web-mini.json, …) are NEVER
+ * synced: a sync tool must not know plugins' configs, and a user-managed
+ * whitelist would itself need syncing (the meta-problem). Machine-dependent
+ * material inside these files is handled by sync views, not exclusion.
+ * All but the first are optional (may not exist on a machine).
+ */
 export const FIXED_FILES = [
 	"settings.json",
 	"models.json",
@@ -23,35 +36,23 @@ export const FIXED_FILES = [
 /** settings.json is required — absence means a broken agent dir. */
 export const REQUIRED_FILE = "settings.json";
 
-/**
- * Root *.json files excluded from the wildcard scan (PLAN.md §3.2), matched
- * case-insensitively (case-insensitive filesystems). settings.json/auth.json
- * are listed to prevent duplicates; they remain valid payload paths.
- */
-export const EXCLUDED_ROOT_JSON = new Set([
-	"settings.json", // fixed item — no duplicate
-	"auth.json", // fixed item — no duplicate
-	"models-store.json", // auto-generated provider catalog
-	"crashes.json", // machine state
-	"mcp.json", // v1.2 scope — must not slip in via the wildcard
-	"pi-sync-mini.json", // this extension's own config/state
-]);
-
 const FIXED_SET = new Set<string>(FIXED_FILES);
 
 export interface BatchFile {
 	/** Path relative to the agent dir; slash-separated, root level only. */
 	path: string;
-	/** Normalized (CRLF→LF) UTF-8 content. */
+	/** Sync-view content (canonical: sorted keys, 2-space, trailing \n). */
 	content: string;
-	/** sha256 of the normalized UTF-8 bytes, hex. */
+	/** sha256 of the sync-view UTF-8 bytes, hex. */
 	sha256: string;
-	/** Normalized byte length (post CRLF→LF) — review #15. */
+	/** Sync-view byte length. */
 	size: number;
+	/** Dotted paths of keys/entries stripped by the view rules (diff sugar). */
+	filtered?: string[];
 }
 
-/** Prefix for the combined-hash domain separation (PLAN.md §4). */
-export const BATCH_VERSION = "pi-sync-batch-v1";
+/** Prefix for the combined-hash domain separation (PLAN.md §4). v2 = views. */
+export const BATCH_VERSION = "pi-sync-batch-v2";
 
 /** CRLF → LF (PLAN.md §4: the Win/Linux equalizer). Lone CRs left untouched. */
 export function normalizeText(s: string): string {
@@ -67,50 +68,42 @@ function byPath(a: BatchFile, b: BatchFile): number {
 }
 
 /**
- * Collect the config batch from `agentDir` (PLAN.md §3.1 + §3.2).
- * Deterministic: results sorted by path. Unreadable wildcard files are skipped
- * (a broken optional file must not block the rest); a missing REQUIRED_FILE
- * throws.
+ * Collect the config batch from `agentDir` (PLAN.md §3, 0.3.0).
+ * Deterministic: results sorted by path; each file stored as its sync view.
+ * The required file (settings.json) must exist AND parse; optional files are
+ * skipped when absent OR unparseable (a broken optional file must not block
+ * the rest — it simply does not sync until repaired).
  */
 export async function collectBatch(agentDir: string): Promise<BatchFile[]> {
 	const files: BatchFile[] = [];
-	const seen = new Set<string>();
 
-	const add = async (path: string, optional: boolean): Promise<void> => {
+	for (const path of FIXED_FILES) {
+		const required = path === REQUIRED_FILE;
 		let raw: string;
 		try {
 			raw = await readFile(join(agentDir, path), "utf8");
 		} catch (err) {
-			if (optional) return;
+			if (!required) continue; // optional: absent
 			throw new Error(
 				`required batch file missing: ${path} (${(err as Error).message})`,
 			);
 		}
-		const content = normalizeText(raw);
+		let view;
+		try {
+			view = computeView(path, raw);
+		} catch (err) {
+			if (!required) continue; // optional: unparseable → does not sync
+			throw new Error(
+				`required batch file unreadable: ${path} — ${(err as Error).message}`,
+			);
+		}
 		files.push({
 			path,
-			content,
-			sha256: sha256Hex(content),
-			size: Buffer.byteLength(content, "utf8"),
+			content: view.content,
+			sha256: sha256Hex(view.content),
+			size: Buffer.byteLength(view.content, "utf8"),
+			filtered: view.filtered,
 		});
-		seen.add(path.toLowerCase());
-	};
-
-	// §3.1 fixed items
-	for (const f of FIXED_FILES) {
-		await add(f, f !== REQUIRED_FILE);
-	}
-
-	// §3.2 wildcard: root *.json minus exclusions
-	const entries = await readdir(agentDir, { withFileTypes: true });
-	for (const e of entries) {
-		if (!e.isFile()) continue; // directories / symlinks / other non-files
-		const name = e.name;
-		const lower = name.toLowerCase();
-		if (!lower.endsWith(".json")) continue;
-		if (EXCLUDED_ROOT_JSON.has(lower)) continue;
-		if (seen.has(lower)) continue; // already added as a fixed item
-		await add(name, true);
 	}
 
 	files.sort(byPath);
@@ -129,55 +122,71 @@ export function batchHash(files: BatchFile[]): string {
 // ── Payload (de)serialization (PLAN.md §5) ───────────────────────────────
 
 export interface SyncPayload {
-	v: 1;
+	v: 2;
+	/** Sync-view contents, keyed by batch path. */
 	files: Record<string, string>;
+	/** Push-side filter report (dotted paths per file) — diff annotation sugar. */
+	filtered?: Record<string, string[]>;
 }
 
 export function serializePayload(files: BatchFile[]): string {
-	const payload: SyncPayload = { v: 1, files: {} };
-	for (const f of files) payload.files[f.path] = f.content;
+	const payload: SyncPayload = { v: 2, files: {} };
+	const filtered: Record<string, string[]> = {};
+	for (const f of files) {
+		payload.files[f.path] = f.content;
+		if (f.filtered && f.filtered.length > 0) filtered[f.path] = f.filtered;
+	}
+	if (Object.keys(filtered).length > 0) payload.filtered = filtered;
 	return JSON.stringify(payload);
 }
 
 /** Parse + shape-validate a decrypted payload (review #13: shape errors are
- *  reported as shape errors, not blamed on the password). */
+ *  reported as shape errors, not blamed on the password). v1 (pre-0.3.0
+ *  wildcard scope) is rejected with an actionable message — no compatibility
+ *  layer; re-push from the source machine. */
 export function parsePayload(json: string): SyncPayload {
 	const obj: unknown = JSON.parse(json);
 	if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
 		throw new Error("payload: not an object");
 	}
-	const p = obj as { v?: unknown; files?: unknown };
-	if (p.v !== 1) throw new Error(`payload: unsupported version ${String(p.v)}`);
+	const p = obj as { v?: unknown; files?: unknown; filtered?: unknown };
+	if (p.v !== 2) {
+		throw new Error(
+			p.v === 1
+				? "payload: snapshot uses the pre-0.3.0 scope (v1) — run /sync out on the source machine to re-push"
+				: `payload: unsupported version ${String(p.v)}`,
+		);
+	}
 	if (typeof p.files !== "object" || p.files === null || Array.isArray(p.files)) {
 		throw new Error("payload: files map missing");
 	}
 	for (const [k, val] of Object.entries(p.files as Record<string, unknown>)) {
 		if (typeof val !== "string") throw new Error(`payload: non-string content for ${k}`);
 	}
+	if (p.filtered !== undefined) {
+		if (typeof p.filtered !== "object" || p.filtered === null || Array.isArray(p.filtered)) {
+			throw new Error("payload: filtered map malformed");
+		}
+		for (const [k, val] of Object.entries(p.filtered as Record<string, unknown>)) {
+			if (!Array.isArray(val) || val.some((x) => typeof x !== "string")) {
+				throw new Error(`payload: filtered entries for ${k} malformed`);
+			}
+		}
+	}
 	return obj as SyncPayload;
 }
 
 /**
- * Validate decrypted payload paths BEFORE writing (PLAN §8 write safety,
- * review #6). Root-level `*.json` only; reject absolute paths, `..`, drive
- * letters, backslashes, subfolders, non-json, and excluded names (especially
- * `pi-sync-mini.json`). settings/auth/models/keybindings are allowed (fixed
- * items despite their exclusion-set entries).
+ * Validate decrypted payload paths BEFORE writing (PLAN §8 write safety).
+ * 0.3.0: membership in the curated batch is the whole check — any path
+ * outside the four pi-owned files (traversal, subfolders, drive letters,
+ * excluded names, pi-sync-mini.json itself, arbitrary new files) is
+ * rejected. GCM already authenticates; this is defense in depth.
  */
 export function validatePayloadPaths(files: Record<string, string>): void {
 	for (const p of Object.keys(files)) {
-		const lower = p.toLowerCase();
-		if (p.length === 0) throw new Error("payload: empty path");
-		if (/^\.\.?$/.test(p)) throw new Error(`payload: escape path: ${p}`);
-		if (p.includes("\\")) throw new Error(`payload: backslash in path: ${p}`);
-		if (p.includes("/")) throw new Error(`payload: subfolder path not allowed: ${p}`);
-		if (/^[A-Za-z]:/.test(p)) throw new Error(`payload: drive letter path: ${p}`);
-		if (p.startsWith("/") || p.startsWith("./")) {
-			throw new Error(`payload: absolute/escape path: ${p}`);
-		}
-		if (!lower.endsWith(".json")) throw new Error(`payload: non-json file: ${p}`);
-		if (EXCLUDED_ROOT_JSON.has(lower) && !FIXED_SET.has(lower)) {
-			throw new Error(`payload: excluded file in payload: ${p}`);
+		if (!FIXED_SET.has(p)) {
+			throw new Error(`payload: path not in sync batch: ${p}`);
 		}
 	}
 }

@@ -2,8 +2,10 @@
  * Real-bucket round-trip probe (manual tool, NOT part of the extension).
  *
  * Full data path against the configured provider, using the REAL config:
- *   collect batch → encrypt → PUT → HEAD (metadata) → GET → decrypt →
- *   verify hash → apply payload to a TEMP dir → diff vs originals.
+ *   collect batch (sync views) → encrypt → PUT → HEAD (metadata) → GET →
+ *   decrypt → verify hash → apply payload to a TEMP dir → compare views
+ *   against the originals (0.3.0: views, not raw files — the temp dir
+ *   starts empty, so merge = view as-is).
  *
  * The real agent dir is only READ here; the pull side applies to a temp dir
  * so live configs are never touched. Prints NO secrets (no keys, no password,
@@ -17,6 +19,7 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	batchHash,
+	collectBatch,
 	normalizeText,
 	parsePayload,
 	sha256Hex,
@@ -49,7 +52,7 @@ const prep = await preparePush({
 	password,
 	machine: cfg.machine,
 	piver: "probe",
-	syncv: "0.1.0",
+	syncv: "0.3.0",
 });
 console.log(`batch     : ${prep.fileCount} files, hash ${prep.batchHash.slice(0, 16)}…, blob ${prep.blob.length} bytes`);
 
@@ -82,17 +85,19 @@ const recomputed = batchHash(files);
 console.log(`decrypt   : ok (${Object.keys(payload.files).length} files), hash match: ${recomputed === head.meta.hash}`);
 if (recomputed !== head.meta.hash) throw new Error("recomputed hash ≠ remote metadata hash");
 
-// 5. Apply to a TEMP dir (never the live agent dir) and diff vs originals
+// 5. Apply to a TEMP dir (never the live agent dir) and compare views.
+//    The temp dir starts empty → merge writes the views verbatim, so each
+//    written file must equal the source agent dir's sync view byte-for-byte.
 const tmp = await mkdtemp(join(tmpdir(), "pisync-probe-"));
 const res = await applyPayload({ agentDir: tmp, payloadJson, expectedHash: head.meta.hash });
 console.log(`apply     : ${res.written.length} files → temp dir`);
+const origFiles = await collectBatch(agentDir);
 let diffs = 0;
-for (const p of res.written) {
-	const original = normalizeText(await readFile(join(agentDir, p), "utf8"));
-	const written = await readFile(join(tmp, p), "utf8");
-	const ok = original === written;
+for (const f of origFiles) {
+	const written = await readFile(join(tmp, f.path), "utf8");
+	const ok = written === f.content; // view comparison (0.3.0)
 	if (!ok) diffs++;
-	console.log(`  ${ok ? "OK  " : "DIFF"} ${p}`);
+	console.log(`  ${ok ? "OK  " : "DIFF"} ${f.path}`);
 }
 await rm(tmp, { recursive: true, force: true });
 

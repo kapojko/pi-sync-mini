@@ -4,12 +4,19 @@
  * Split so the network layer (index.ts) stays thin and the critical safety
  * logic here is pure fs+crypto, fully testable without S3:
  *
- * - preparePush: collect batch → serialize → encrypt → build metadata.
- * - applyPayload: validate → verify hash → backup → atomic write.
+ * - preparePush: collect batch (sync views) → serialize → encrypt → metadata.
+ * - applyPayload: validate → verify hash → backup → MERGE remote views into
+ *   the local real files → atomic write (0.3.0 merge semantics).
  *
- * Write safety (review #3/#6): paths validated against the v1 allowlist,
- * recomputed batch hash must equal the remote metadata hash BEFORE anything
+ * Write safety (review #3/#6): payload paths must be batch members, the
+ * recomputed view hash must equal the remote metadata hash BEFORE anything
  * is written, writes are temp+rename atomic, backups keep last 5.
+ *
+ * Merge semantics (0.3.0): the remote payload carries sync VIEWS; the local
+ * real file keeps whatever the views filter out (settings ignored keys,
+ * `*local*` entries, OAuth credentials, local-only api keys). A broken local
+ * settings.json aborts the whole pull before any write; broken optional
+ * files are replaced with the view + warning.
  */
 import {
 	access,
@@ -28,12 +35,19 @@ import {
 	collectBatch,
 	normalizeText,
 	parsePayload,
+	REQUIRED_FILE,
 	serializePayload,
 	sha256Hex,
 	validatePayloadPaths,
 	type BatchFile,
 } from "./batch.ts";
 import { encryptBlob } from "./crypto.ts";
+import {
+	canonicalize,
+	deepMerge,
+	isApiKeyEntry,
+	keepFilteredParts,
+} from "./views.ts";
 
 /** How many timestamped backup dirs to keep (PLAN §8; prune on write). */
 export const BACKUP_KEEP = 5;
@@ -88,6 +102,69 @@ export interface ApplyPayloadResult {
 	written: string[];
 	/** Backup directory created (null when nothing was replaced / disabled). */
 	backupDir: string | null;
+	/** Non-fatal issues (broken optional local file replaced, …). */
+	warnings: string[];
+}
+
+/** Local real-file state during a pull (pre-pass result). */
+type LocalFile =
+	| { kind: "absent" }
+	| { kind: "parsed"; value: unknown }
+	| { kind: "broken" };
+
+function isObjectLike(v: unknown): v is Record<string, unknown> {
+	return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+async function readLocal(agentDir: string, path: string): Promise<LocalFile> {
+	let raw: string;
+	try {
+		raw = await readFile(join(agentDir, path), "utf8");
+	} catch {
+		return { kind: "absent" };
+	}
+	try {
+		return { kind: "parsed", value: JSON.parse(raw) };
+	} catch {
+		return { kind: "broken" };
+	}
+}
+
+/**
+ * Merge the remote view into the local real file. Returns the canonical
+ * content to write. `extra` = the local parts the view would filter out
+ * (ignored/local/OAuth entries) — preserved via deepMerge; auth.json also
+ * keeps local-only api_key entries (overwrite-only decision, 0.3.0).
+ */
+function mergeView(path: string, viewContent: string, local: LocalFile, warnings: string[]): string {
+	let viewObj: unknown;
+	try {
+		viewObj = JSON.parse(viewContent);
+	} catch {
+		throw new Error(`payload view for ${path} is not valid JSON`);
+	}
+	if (!isObjectLike(viewObj)) {
+		throw new Error(`payload view for ${path} is not a JSON object`);
+	}
+	if (local.kind === "absent") return canonicalize(viewObj);
+	if (local.kind === "broken") {
+		warnings.push(
+			`local ${path} was not valid JSON — replaced with the remote view (nothing preservable)`,
+		);
+		return canonicalize(viewObj);
+	}
+
+	const extra = keepFilteredParts(path, local.value);
+	let merged = deepMerge(viewObj, isObjectLike(extra) ? extra : {});
+	if (path === "auth.json") {
+		// local-only api_key entries survive (remote api keys won above)
+		if (isObjectLike(local.value)) {
+			for (const [k, v] of Object.entries(local.value)) {
+				if (isApiKeyEntry(v) && !(k in merged)) merged[k] = v;
+			}
+		}
+	}
+	return canonicalize(merged);
 }
 
 export async function applyPayload(opts: ApplyPayloadOptions): Promise<ApplyPayloadResult> {
@@ -114,15 +191,31 @@ export async function applyPayload(opts: ApplyPayloadOptions): Promise<ApplyPayl
 		);
 	}
 
+	// Pre-pass: read + parse local real files BEFORE anything is written. A
+	// broken settings.json (required file) aborts the whole pull; broken
+	// optional files are noted and replaced with the view later.
+	const locals = new Map<string, LocalFile>();
+	for (const f of files) {
+		const local = await readLocal(opts.agentDir, f.path);
+		if (local.kind === "broken" && f.path === REQUIRED_FILE) {
+			throw new Error(
+				`local ${f.path} is not valid JSON — fix or restore it, then pull again (nothing written)`,
+			);
+		}
+		locals.set(f.path, local);
+	}
+
 	const paths = files.map((f) => f.path).sort();
 	const backupDir = opts.backup === false ? null : await backupExisting(opts.agentDir, paths);
 
+	const warnings: string[] = [];
 	for (const f of files) {
+		const content = mergeView(f.path, f.content, locals.get(f.path) as LocalFile, warnings);
 		// auth.json gets 0600 AT CREATION (review #6); others default mode.
 		const mode = f.path === "auth.json" ? 0o600 : undefined;
-		await atomicWrite(join(opts.agentDir, f.path), f.content, mode);
+		await atomicWrite(join(opts.agentDir, f.path), content, mode);
 	}
-	return { written: paths, backupDir };
+	return { written: paths, backupDir, warnings };
 }
 
 // ── Write helpers ────────────────────────────────────────────────────────

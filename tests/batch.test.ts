@@ -1,11 +1,11 @@
 /**
- * Tests for batch collection, normalization, hashing, payload
+ * Tests for batch collection (0.3.0 curated scope), hashing, payload
  * (de)serialization, path validation, and S3 metadata (batch.ts).
  * Run: npm test
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -32,31 +32,57 @@ test("normalizeText: CRLF → LF, lone CR untouched", () => {
 	assert.equal(normalizeText("no line breaks"), "no line breaks");
 });
 
-test("collectBatch: fixed items + wildcard minus exclusions, sorted, normalized", async () => {
+test("collectBatch: curated 4-file batch only — unrelated root json ignored", async () => {
 	const dir = await tempAgentDir();
 	try {
-		await writeFile(join(dir, "settings.json"), '{\r\n  "a": 1\r\n}\r\n');
-		await writeFile(join(dir, "proxy-mini.json"), '{"httpProxy":null}\n');
-		// Excluded / non-matching files:
+		await writeFile(join(dir, "settings.json"), '{"packages":["x"]}\n');
+		await writeFile(join(dir, "keybindings.json"), '{"save":"ctrl+s"}\n');
+		await writeFile(join(dir, "models.json"), '{"providers":{}}\n');
+		// machine-state / extension / pi-managed files must NOT enter the batch
+		await writeFile(join(dir, "trust.json"), '{"D:\\\\Jira":true}\n');
+		await writeFile(join(dir, "web-mini.json"), '{"exaApiKey":"x"}\n');
 		await writeFile(join(dir, "crashes.json"), "{}\n");
-		await writeFile(join(dir, "models-store.json"), "{}\n");
-		await writeFile(join(dir, "mcp.json"), "{}\n");
+		await writeFile(join(dir, "proxy-mini.json"), "{}\n");
 		await writeFile(join(dir, "pi-sync-mini.json"), "{}\n");
-		await writeFile(join(dir, "notes.txt"), "ignored\n");
-		await mkdir(join(dir, "sub"));
-		await writeFile(join(dir, "sub", "inner.json"), "{}\n");
 
 		const files = await collectBatch(dir);
-		assert.deepEqual(
-			files.map((f) => f.path),
-			["proxy-mini.json", "settings.json"],
-		);
+		// auth.json absent → skipped (optional); sorted by path
+		assert.deepEqual(files.map((f) => f.path), [
+			"keybindings.json",
+			"models.json",
+			"settings.json",
+		]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
 
+test("collectBatch: settings stored as sync view, filtered reported", async () => {
+	const dir = await tempAgentDir();
+	try {
+		await writeFile(
+			join(dir, "settings.json"),
+			JSON.stringify({
+				lastChangelogVersion: "1.11.0",
+				defaultProvider: "llama-swappy-local",
+				packages: ["npm:pi-questions"],
+				defaultModel: "qwen4-35b-a3b",
+			}),
+		);
+		const files = await collectBatch(dir);
 		const settings = files.find((f) => f.path === "settings.json");
 		assert.ok(settings);
-		assert.equal(settings.content, '{\n  "a": 1\n}\n'); // CRLF normalized
-		assert.equal(settings.size, Buffer.byteLength(settings.content)); // normalized size (review #15)
-		assert.match(settings.sha256, /^[0-9a-f]{64}$/);
+		const view = JSON.parse(settings.content);
+		assert.deepEqual(Object.keys(view).sort(), ["packages"]);
+		assert.ok(!settings.content.includes("lastChangelogVersion"));
+		assert.ok(!settings.content.includes("llama-swappy-local"));
+		assert.ok(!settings.content.includes("defaultModel")); // machine-local now
+		assert.deepEqual([...(settings.filtered ?? [])].sort(), [
+			"defaultModel",
+			"defaultProvider",
+			"lastChangelogVersion",
+		]);
+		assert.equal(settings.sha256, sha256Hex(settings.content));
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -80,15 +106,36 @@ test("collectBatch: missing settings.json throws; missing optional files skipped
 	}
 });
 
+test("collectBatch: broken optional file skipped; broken settings throws unreadable", async () => {
+	const dir = await tempAgentDir();
+	try {
+		await writeFile(join(dir, "settings.json"), '{"packages":["x"]}\n');
+		await writeFile(join(dir, "auth.json"), "{broken json");
+		const files = await collectBatch(dir);
+		assert.deepEqual(
+			files.map((f) => f.path),
+			["settings.json"],
+		);
+
+		await writeFile(join(dir, "settings.json"), "{broken json");
+		await assert.rejects(
+			() => collectBatch(dir),
+			/required batch file unreadable: settings\.json/,
+		);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("collectBatch: CRLF and LF copies produce the same batch hash (Win/Linux parity)", async () => {
 	const lf = await tempAgentDir();
 	const crlf = await tempAgentDir();
 	try {
-		const body = '{"defaultProvider":"x","packages":["a"]}\n';
+		const body = '{"defaultProvider":"x","packages":["a"],"lastChangelogVersion":"1"}\n';
 		await writeFile(join(lf, "settings.json"), body);
-		await writeFile(join(lf, "proxy-mini.json"), '{"noProxy":"ru"}\n');
+		await writeFile(join(lf, "models.json"), '{"providers":{"neuralwatt":{}}}\n');
 		await writeFile(join(crlf, "settings.json"), body.replaceAll("\n", "\r\n"));
-		await writeFile(join(crlf, "proxy-mini.json"), '{"noProxy":"ru"}\r\n');
+		await writeFile(join(crlf, "models.json"), '{"providers":{"neuralwatt":{}}}\r\n');
 
 		const [a, b] = await Promise.all([collectBatch(lf), collectBatch(crlf)]);
 		assert.equal(batchHash(a), batchHash(b));
@@ -113,51 +160,72 @@ test("batchHash: order-independent and content-sensitive", () => {
 	assert.match(batchHash(a), /^[0-9a-f]{64}$/);
 });
 
-test("payload: serialize → parse roundtrip", () => {
+test("payload: serialize → parse roundtrip (v2, filtered map)", () => {
 	const files: BatchFile[] = [
-		{ path: "settings.json", content: '{"a":1}\n', sha256: "x", size: 8 },
-		{ path: "auth.json", content: '{"llama-swappy":{}}\n', sha256: "y", size: 21 },
+		{
+			path: "settings.json",
+			content: '{\n  "packages": []\n}\n',
+			sha256: "x",
+			size: 20,
+			filtered: ["lastChangelogVersion"],
+		},
+		{ path: "auth.json", content: "{}\n", sha256: "y", size: 3 },
 	];
 	const parsed = parsePayload(serializePayload(files));
-	assert.equal(parsed.v, 1);
+	assert.equal(parsed.v, 2);
 	assert.deepEqual(parsed.files, {
-		"settings.json": '{"a":1}\n',
-		"auth.json": '{"llama-swappy":{}}\n',
+		"settings.json": '{\n  "packages": []\n}\n',
+		"auth.json": "{}\n",
 	});
+	assert.deepEqual(parsed.filtered, { "settings.json": ["lastChangelogVersion"] });
+});
+
+test("payload: v1 (pre-0.3.0) rejected with actionable scope message", () => {
+	assert.throws(
+		() => parsePayload(JSON.stringify({ v: 1, files: { "settings.json": "{}" } })),
+		/pre-0\.3\.0 scope.*\/sync out/,
+	);
 });
 
 test("payload: parse rejects malformed shapes (review #13)", () => {
 	assert.throws(() => parsePayload("[]"), /not an object/);
-	assert.throws(() => parsePayload('{"v":2,"files":{}}'), /unsupported version 2/);
-	assert.throws(() => parsePayload('{"v":1,"files":[]}'), /files map missing/);
-	assert.throws(() => parsePayload('{"v":1,"files":{"a.json":5}}'), /non-string content/);
+	assert.throws(() => parsePayload('{"v":3,"files":{}}'), /unsupported version 3/);
+	assert.throws(() => parsePayload('{"v":2,"files":[]}'), /files map missing/);
+	assert.throws(() => parsePayload('{"v":2,"files":{"settings.json":5}}'), /non-string content/);
+	assert.throws(() => parsePayload('{"v":2,"files":{},"filtered":[]}'), /filtered map malformed/);
+	assert.throws(
+		() => parsePayload('{"v":2,"files":{},"filtered":{"settings.json":[5]}}'),
+		/filtered entries for settings\.json malformed/,
+	);
 });
 
-test("validatePayloadPaths: allowlist accepts only root-level non-excluded *.json (review #6)", () => {
+test("validatePayloadPaths: membership in the curated batch is the whole check", () => {
 	assert.doesNotThrow(() =>
 		validatePayloadPaths({
 			"settings.json": "",
 			"auth.json": "",
 			"models.json": "",
 			"keybindings.json": "",
-			"proxy-mini.json": "",
 		}),
 	);
-	const bad: Array<[string, RegExp]> = [
-		["", /empty path/],
-		["..", /escape path/],
-		["C:\\evil.json", /backslash|drive letter/],
-		["C:evil.json", /drive letter/],
-		["/abs.json", /absolute|not allowed/],
-		["./rel.json", /not allowed/],
-		["sub/inner.json", /not allowed/],
-		["notes.txt", /non-json/],
-		["pi-sync-mini.json", /excluded/],
-		["models-store.json", /excluded/],
-		["mcp.json", /excluded/],
+	const bad = [
+		"",
+		"proxy-mini.json", // extension config — never synced in 0.3.0
+		"trust.json",
+		"pi-sync-mini.json",
+		"../evil.json",
+		"sub/inner.json",
+		"C:\\evil.json",
+		"/abs.json",
+		"./rel.json",
+		"notes.txt",
 	];
-	for (const [p, re] of bad) {
-		assert.throws(() => validatePayloadPaths({ [p]: "" }), re, `expected reject: ${JSON.stringify(p)}`);
+	for (const p of bad) {
+		assert.throws(
+			() => validatePayloadPaths({ [p]: "" }),
+			/not in sync batch/,
+			`expected reject: ${JSON.stringify(p)}`,
+		);
 	}
 });
 
@@ -174,7 +242,7 @@ test("metadata: build → parse roundtrip (ASCII + non-ASCII machine)", () => {
 		hash,
 		machine: "юзер-pc",
 		piver: "1.11.0",
-		syncv: "0.1.0",
+		syncv: "0.3.0",
 		filecount: 7,
 		created: "2026-12-24T00:00:00.000Z",
 	});

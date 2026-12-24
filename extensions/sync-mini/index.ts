@@ -5,8 +5,11 @@
  * Commands:
  *   /sync          → status (local batch + remote verdict)
  *   /sync auth     → configure endpoint / keys / bucket / prefix / password
- *   /sync in       → M4: pull + decrypt remote snapshot, overwrite local
- *   /sync out      → M4: push encrypted local batch (plain last-write-wins)
+ *   /sync in       → pull: decrypt remote snapshot, MERGE sync views into
+ *                    local files (filtered-out local parts preserved),
+ *                    backup + atomic write; prints a /reload hint (0.3.0:
+ *                    no auto-reload — consistent with manual config edits)
+ *   /sync out      → push encrypted local batch (plain last-write-wins)
  *   /sync diff     → per-file local↔remote comparison (line diffs, secrets
  *                    fingerprinted; password only needed when diverged)
  *
@@ -45,7 +48,7 @@ import {
 } from "./config.ts";
 import { SNAPSHOT_KEY, getObject, headObject, putObject } from "./s3.ts";
 
-const EXT_VERSION = "0.2.0";
+const EXT_VERSION = "0.3.0";
 
 /** Remote hashes already notified this process (review #11: one notice per
  *  divergence per process, even across reloads). */
@@ -486,12 +489,11 @@ async function cmdSyncIn(ctx: ExtensionCommandContext): Promise<void> {
 		`written: ${result.written.join(", ")}`,
 	];
 	if (result.backupDir) lines.push(`previous versions backed up: ${result.backupDir}`);
+	for (const w of result.warnings) lines.push(`warning: ${w}`);
+	// 0.3.0: print-only — the user runs /reload when ready (consistent with
+	// manual settings edits; no in-process state change mid-command).
+	lines.push("run /reload to apply the changes");
 	ctx.ui.notify(lines.join("\n"), "info");
-
-	// PLAN §8 (review #7): apply settings/auth changes immediately. The handler
-	// keeps running in the old call frame; session_start re-fires with
-	// reason "reload", which the startup check skips (M5) — no loop.
-	await ctx.reload();
 }
 
 // ── /sync diff ─────────────────────────────────────────────────────────
@@ -607,7 +609,7 @@ async function cmdDiff(ctx: ExtensionCommandContext): Promise<void> {
 		return;
 	}
 
-	const diff = diffBatches(files, remoteFiles);
+	const diff = diffBatches(files, remoteFiles, payload.filtered);
 	lines.push(...renderDiff(diff));
 	ctx.ui.notify(lines.join("\n"), "info");
 }

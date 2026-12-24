@@ -195,6 +195,10 @@ export interface FileDiff {
 	formattingOnly: boolean;
 	/** Number of secret values fingerprinted across both sides. */
 	maskedCount: number;
+	/** Keys/entries the view rules stripped locally (dotted paths). */
+	filteredLocal?: string[];
+	/** Keys/entries the view rules stripped on the remote side (push report). */
+	filteredRemote?: string[];
 }
 
 export interface DiffResult {
@@ -213,6 +217,7 @@ export interface DiffResult {
 export function diffBatches(
 	local: BatchFile[],
 	remoteFiles: Record<string, string>,
+	remoteFiltered?: Record<string, string[]>,
 ): DiffResult {
 	const localMap = new Map(local.map((f) => [f.path, f]));
 	const paths = [...new Set([...localMap.keys(), ...Object.keys(remoteFiles)])].sort();
@@ -269,6 +274,8 @@ export function diffBatches(
 			truncated,
 			formattingOnly,
 			maskedCount,
+			filteredLocal: lf.filtered,
+			filteredRemote: remoteFiltered?.[path],
 		});
 	}
 
@@ -291,6 +298,12 @@ export function renderDiff(diff: DiffResult): string[] {
 		lines.push(
 			`~ ${f.path} (${f.localSize}B → ${f.remoteSize}B · sha ${f.localSha?.slice(0, 8)}… → ${f.remoteSha?.slice(0, 8)}…)`,
 		);
+		if (f.filteredLocal && f.filteredLocal.length > 0) {
+			lines.push(`  local hidden by sync rules: ${f.filteredLocal.join(", ")}`);
+		}
+		if (f.filteredRemote && f.filteredRemote.length > 0) {
+			lines.push(`  remote hidden by sync rules: ${f.filteredRemote.join(", ")}`);
+		}
 		if (f.maskedCount > 0) {
 			lines.push(
 				`  ${f.maskedCount} secret value${f.maskedCount === 1 ? "" : "s"} fingerprinted — values hidden`,
